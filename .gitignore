@@ -1,0 +1,7 @@
+/.venv/
+/.local/
+/sources/
+/runs/
+/.oa-run-*/
+.oa-partials/
+__pycache__/

@@ -1,0 +1,697 @@
+{
+  "version": 1,
+  "order": "ready_first",
+  "max_idle_seconds": 300,
+  "unknown": {
+    "mode": "serial",
+    "max_active": 1,
+    "min_gap_seconds": 60
+  },
+  "default": {
+    "max_active": 1,
+    "min_gap_seconds": 180,
+    "windows": [
+      {
+        "seconds": 3600,
+        "max": 20
+      }
+    ]
+  },
+  "groups": {
+    "elsevier": {
+      "max_active": 1,
+      "min_gap_seconds": 120,
+      "windows": [
+        {
+          "seconds": 3600,
+          "max": 24
+        }
+      ]
+    }
+  },
+  "accounts": {
+    "fudan": {
+      "id": "fudan-default",
+      "institution": "fudan"
+    },
+    "szu": {
+      "id": "szu-default",
+      "institution": "szu"
+    }
+  },
+  "global": {
+    "max_active": 4,
+    "min_gap_seconds": 5
+  },
+  "journals": {},
+  "sites": {
+    "aacrjournals.org": {
+      "min_gap_seconds": 360,
+      "windows": [
+        {
+          "seconds": 3600,
+          "max": 10
+        },
+        {
+          "seconds": 86400,
+          "max": 50
+        }
+      ],
+      "aliases": [
+        "www.aacrjournals.org"
+      ],
+      "account_order": [
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "academic.oup.com": {
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "ajronline.org": {
+      "aliases": [
+        "www.ajronline.org"
+      ],
+      "account_order": [
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "annalsofoncology.org": {
+      "aliases": [
+        "www.annalsofoncology.org"
+      ],
+      "group": "elsevier",
+      "account_order": [
+        "szu",
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "ascopubs.org": {
+      "aliases": [
+        "www.ascopubs.org"
+      ],
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "ashpublications.org": {
+      "aliases": [
+        "www.ashpublications.org"
+      ],
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "auajournals.org": {
+      "aliases": [
+        "www.auajournals.org"
+      ],
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "cell.com": {
+      "aliases": [
+        "www.cell.com"
+      ],
+      "group": "elsevier",
+      "min_gap_seconds": 360,
+      "windows": [
+        {
+          "seconds": 3600,
+          "max": 10
+        }
+      ],
+      "account_order": [
+        "szu",
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "ejcancer.com": {
+      "aliases": [
+        "www.ejcancer.com"
+      ],
+      "group": "elsevier",
+      "account_order": [
+        "szu",
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "esmoopen.com": {
+      "aliases": [
+        "www.esmoopen.com"
+      ],
+      "group": "elsevier",
+      "account_order": [
+        "szu",
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "europeanurology.com": {
+      "aliases": [
+        "www.europeanurology.com"
+      ],
+      "group": "elsevier",
+      "account_order": [
+        "szu",
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "frontiersin.org": {
+      "aliases": [
+        "www.frontiersin.org"
+      ],
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "giejournal.org": {
+      "aliases": [
+        "www.giejournal.org"
+      ],
+      "group": "elsevier",
+      "account_order": [
+        "szu",
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "ingentaconnect.com": {
+      "aliases": [
+        "www.ingentaconnect.com"
+      ],
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "jacc.org": {
+      "aliases": [
+        "www.jacc.org"
+      ],
+      "account_order": [
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "jamanetwork.com": {
+      "aliases": [
+        "www.jamanetwork.com"
+      ],
+      "account_order": [
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "jitc.bmj.com": {
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "jnccn.org": {
+      "aliases": [
+        "www.jnccn.org"
+      ],
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "jnm.snmjournals.org": {
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "journals.lww.com": {
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "jto.org": {
+      "aliases": [
+        "www.jto.org"
+      ],
+      "group": "elsevier",
+      "account_order": [
+        "szu",
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "link.springer.com": {
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "modernpathology.org": {
+      "aliases": [
+        "www.modernpathology.org"
+      ],
+      "group": "elsevier",
+      "account_order": [
+        "szu",
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "nature.com": {
+      "aliases": [
+        "www.nature.com"
+      ],
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "onlinelibrary.wiley.com": {
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "ovid.com": {
+      "aliases": [
+        "www.ovid.com"
+      ],
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "pathsocjournals.onlinelibrary.wiley.com": {
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "pubs.rsna.org": {
+      "account_order": [
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "redjournal.org": {
+      "aliases": [
+        "www.redjournal.org"
+      ],
+      "group": "elsevier",
+      "account_order": [
+        "szu",
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "science.org": {
+      "aliases": [
+        "www.science.org"
+      ],
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "sciencedirect.com": {
+      "aliases": [
+        "www.sciencedirect.com",
+        "pdf.sciencedirectassets.com"
+      ],
+      "group": "elsevier",
+      "account_order": [
+        "szu",
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "spj.science.org": {
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "tandfonline.com": {
+      "aliases": [
+        "www.tandfonline.com"
+      ],
+      "account_order": [
+        "fudan",
+        "szu"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "thebreastonline.com": {
+      "aliases": [
+        "www.thebreastonline.com"
+      ],
+      "group": "elsevier",
+      "account_order": [
+        "szu",
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "thegreenjournal.com": {
+      "aliases": [
+        "www.thegreenjournal.com"
+      ],
+      "group": "elsevier",
+      "account_order": [
+        "szu",
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    },
+    "thelancet.com": {
+      "aliases": [
+        "www.thelancet.com"
+      ],
+      "group": "elsevier",
+      "account_order": [
+        "szu",
+        "fudan"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 3600,
+            "max": 2
+          }
+        ]
+      }
+    }
+  }
+}

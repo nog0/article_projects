@@ -1,0 +1,4 @@
+DrissionPage==4.1.1.4
+curl_cffi==0.15.0
+python3-xlib==0.15; sys_platform == "linux"
+PyAutoGUI==0.9.54; sys_platform != "linux"

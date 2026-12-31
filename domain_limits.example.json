@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "order": "ready_first",
+  "max_idle_seconds": 300,
+  "unknown": {
+    "mode": "serial",
+    "max_active": 1,
+    "min_gap_seconds": 60
+  },
+  "default": {
+    "max_active": 1,
+    "min_gap_seconds": 180,
+    "windows": [
+      {
+        "seconds": 3600,
+        "max": 20
+      }
+    ]
+  },
+  "groups": {
+    "elsevier": {
+      "max_active": 1,
+      "min_gap_seconds": 120,
+      "windows": [
+        {
+          "seconds": 3600,
+          "max": 24
+        }
+      ]
+    }
+  },
+  "sites": {
+    "sciencedirect.com": {
+      "aliases": [
+        "www.sciencedirect.com",
+        "pdf.sciencedirectassets.com"
+      ],
+      "group": "elsevier"
+    },
+    "cell.com": {
+      "aliases": [
+        "www.cell.com"
+      ],
+      "group": "elsevier",
+      "min_gap_seconds": 360,
+      "windows": [
+        {
+          "seconds": 3600,
+          "max": 10
+        }
+      ]
+    },
+    "aacrjournals.org": {
+      "min_gap_seconds": 360,
+      "windows": [
+        {
+          "seconds": 3600,
+          "max": 10
+        },
+        {
+          "seconds": 86400,
+          "max": 50
+        }
+      ]
+    },
+    "example.org": {
+      "windows": [],
+      "max_active": 1,
+      "account_order": [
+        "a",
+        "b",
+        "c"
+      ],
+      "per_account": {
+        "count": "successful_pdf",
+        "windows": [
+          {
+            "seconds": 86400,
+            "max": 100
+          }
+        ]
+      }
+    }
+  },
+  "accounts": {
+    "a": {
+      "id": "fd-01",
+      "institution": "fudan"
+    },
+    "b": {
+      "id": "fd-02",
+      "institution": "fudan"
+    },
+    "c": {
+      "id": "szu-01",
+      "institution": "szu"
+    }
+  },
+  "global": {
+    "max_active": 2,
+    "min_gap_seconds": 5
+  }
+}
