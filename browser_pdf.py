@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
 import domain_limits
-from cloudflare_click import CloudflareClicker, focus_tab, interaction_guard
+from cloudflare_click import CloudflareClicker, interaction_guard
 from fudan_login import SZU_MANUAL_HOSTS
 from oa_archive import is_pdf
 from runtime_platform import DEFAULT_CHROME_PROXY
@@ -35,16 +35,6 @@ DOWNLOAD_TIMEOUT = 60
 PDF_START_TIMEOUT = 12
 PDF_MENU_RETRY_DELAY = 2
 VERIFICATION_TIMEOUT = 600
-
-MANUAL_VERIFICATION_LABELS = {
-    "recaptcha": "Google reCAPTCHA 验证",
-    "waf": "AWS WAF CAPTCHA 验证",
-}
-
-
-def manual_verification_label(kind):
-    return MANUAL_VERIFICATION_LABELS.get(kind, "人工验证")
-
 
 class PaidAccessError(PermissionError):
     """The publisher shows that the article requires purchase or subscription."""
@@ -84,7 +74,6 @@ const challenge = elsevierPdfVerification ||
     ));
 const page = {
     challenge,
-    manualVerification: null,
     quotaHost: location.hostname,
     quotaStatus: responseStatus,
     quotaArticle: !challenge && Boolean(document.querySelector('meta[name="citation_doi" i]')?.content),
@@ -199,20 +188,10 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
 
         if page and page["startedAt"] != previous_document:
             domain_limits.page_event(page)
-            manual_verification = page.get("manualVerification")
-            if manual_verification:
+            if page["challenge"]:
                 if verification_deadline is None:
                     verification_deadline = monotonic() + VERIFICATION_TIMEOUT
-                    focus_tab(browser, tab)
-                    label = manual_verification_label(manual_verification)
-                    prompt = f"完成 PDF 下载阶段的 {label}" if downloading else f"完成 {label}"
-                    print(f"请在 Chrome 中为 {article_id} {prompt}，最多等待 {VERIFICATION_TIMEOUT} 秒。",
-                          file=sys.stderr, flush=True)
-                verification_clicker = None
-            elif page["challenge"]:
-                if verification_deadline is None:
-                    verification_deadline = monotonic() + VERIFICATION_TIMEOUT
-                    focus_tab(browser, tab)
+                    # The clicker activates the window on each attempt.
                     prompt = "完成 PDF 下载阶段的人机验证" if downloading else "完成人工验证"
                     print(f"请在 Chrome 中为 {article_id} {prompt}，最多等待 {VERIFICATION_TIMEOUT} 秒。",
                           file=sys.stderr, flush=True)
@@ -395,14 +374,14 @@ def _connect_browser(debug_port=None, *, profile_root=None):
 
 
 def open_new_tab(browser):
-    """Create a tab without letting a background window steal a pending click."""
+    """Create a background tab; activate it only when the task needs focus."""
     with interaction_guard():
-        return browser.new_tab()
+        return browser.new_tab(background=True)
 
 
 @contextmanager
 def isolated_collection_tabs(count, *, queue="pmc", preferred_port=None):
-    """Open one tab per temporary Chrome user data directory."""
+    """Return the initial tab of each temporary Chrome user data directory."""
     with TemporaryDirectory(prefix=f"article-{queue}-chrome-") as directory, ExitStack() as browsers:
         def quit_browser(browser):
             with interaction_guard():

@@ -21,7 +21,6 @@ const challenge = inspect({
     title: 'Just a moment...', querySelector: unexpected, querySelectorAll: unexpected,
 }, location, performance, {});
 assert.equal(challenge.challenge, true);
-assert.equal(challenge.manualVerification, null);
 assert.equal(challenge.forbidden, true);
 
 const article = {title: 'Paper', querySelector: selector => {

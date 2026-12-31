@@ -103,6 +103,8 @@ const verification = () => [...document.querySelectorAll(
 )].some(visible);
 const ready = () => onLoginPage() && document.readyState === 'complete' &&
     enabled(account) && enabled(password) && visible(submit) && !verification();
+if (mode === 'prepare' && verification()) return 'verification';
+if (mode === 'prepare' && password.value) return 'manual';
 if (!ready() || password.value) return notSubmitted;
 if (mode === 'prepare') return 'ready';
 if (account.value && account.value !== arguments[3]) return notSubmitted;
@@ -209,46 +211,59 @@ def _load_login(config_path):
 
 
 class PasswordLogin:
-    """Submit once per visit, with one retry after a confirmed non-submission."""
+    """Submit once per visit and report pending, retry, submitted, or manual state."""
 
     def __init__(self, school=FUDAN):
         self.school = school
         self.script = _LOGIN_PAGE + (_SZU_FORM if school == SZU else _FUDAN_FORM) + _FILL_FORM
         self.finished = False
         self.retry_at = None
+        self.state = "idle"
 
     def try_submit(self, tab):
+        if self.state in {"submitted", "manual"}:
+            return self.state
         if self.finished or (self.retry_at is not None and monotonic() < self.retry_at):
-            return
+            return self.state
         url = urlsplit(tab.url)
         if url.scheme != "https" or url.netloc != self.school.login_host or url.path.rstrip("/") != self.school.login_path:
-            return
+            return self.state
         origin = f"https://{self.school.login_host}"
         state = tab.run_js(self.script, origin, self.school.login_path, "prepare", timeout=4)
+        if state in {"verification", "manual"}:
+            self.state = "manual"
+            return self.state
         if state != "ready":
-            return
+            return self.state
 
         self.finished = True
         try:
             credentials = _load_login(self.school.config)
         except LoginConfigError as error:
             print(f"{error} 请在 Chrome 中手动登录。", flush=True)
-            return
+            self.state = "manual"
+            return self.state
         if credentials is None:
             print(f"未找到登录配置 {self.school.config}。可手动登录，或用 --institution {self.school.key} --save-login 保存后下次自动填写。", flush=True)
-            return
+            self.state = "manual"
+            return self.state
         try:
             state = tab.run_js(self.script, origin, self.school.login_path, "submit", *credentials, timeout=4)
         except Exception:
             # Browser protocol errors can contain request arguments. Keep that diagnostic private.
             state = None
         if state == "submitted":
+            self.state = "submitted"
             print(f"已提交{self.school.chinese}统一认证账号密码，等待校方响应。", flush=True)
         elif state == "not-submitted" and self.retry_at is None:
             self.retry_at = monotonic() + LOGIN_RETRY_DELAY
             self.finished = False
+            self.state = "retry"
             print(f"{self.school.chinese}统一认证表单尚未提交，待表单就绪后重试一次。", flush=True)
         elif state == "not-submitted":
+            self.state = "manual"
             print(f"{self.school.chinese}统一认证表单仍未提交，请在 Chrome 中完成登录。", flush=True)
         else:
+            self.state = "manual"
             print("自动提交结果无法确认，请在 Chrome 中查看登录状态。", flush=True)
+        return self.state

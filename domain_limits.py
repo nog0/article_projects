@@ -60,7 +60,9 @@ def number(n, minimum=1, maximum=2**31-1):
 
 def validate_rule(rule, extra=""):
     check(rule, "max_active min_gap_seconds windows " + extra)
-    number(rule.get("max_active", 1))
+    # Older run policies may still include max_active. Only workers control concurrency.
+    if "max_active" in rule:
+        number(rule["max_active"])
     number(rule.get("min_gap_seconds", 0), 0, WEEK)
     windows = rule.get("windows", [])
     if not isinstance(windows, list):
@@ -94,13 +96,10 @@ class Policy:
         self.cooldown = number(cfg.get("cooldown_seconds", 1800))
         unknown = cfg.get("unknown", {})
         validate_rule(unknown, "mode")
-        self.strict = unknown.get("mode", "serial") == "strict"
-        if (self.order not in ("ready_first", "strict") or unknown.get("mode", "serial") not in
-                ("serial", "strict") or unknown.get("max_active", 1) != 1):
-            raise ValueError("调度顺序或未知域名策略无效")
-        self.global_rule = cfg.get("global", {"max_active": 2, "min_gap_seconds": 5})
-        self.unknown = {"max_active": 1, "min_gap_seconds": 60, **unknown}
-        self.default = {"max_active": 1, "min_gap_seconds": 180, "windows": [{"seconds": 3600, "max": 20}]}
+        if self.order not in ("ready_first", "strict"):
+            raise ValueError("调度顺序无效")
+        self.global_rule = cfg.get("global", {})
+        self.default = {"min_gap_seconds": 180, "windows": [{"seconds": 3600, "max": 20}]}
         validate_rule(cfg.get("default", {}))
         self.default.update(cfg.get("default", {}))
         validate_rule(self.global_rule)
@@ -171,7 +170,7 @@ class Policy:
 
     def scopes(self, site):
         if site == UNKNOWN:
-            return {"unknown": self.unknown}
+            return {"unknown": {}}
         rule = self.sites.get(site, self.default)
         result = {"site:" + site: rule}
         if group := rule.get("group"):
@@ -234,6 +233,11 @@ def retry_after(value, now):
 class Wait:
     until: float
     reason: str
+    skip: bool = False
+
+    def priority(self):
+        """An exhausted window takes precedence over a temporary start delay."""
+        return self.skip, self.until
 
 
 class Deferred(Exception):
@@ -263,7 +267,7 @@ CREATE TABLE IF NOT EXISTS attempts_log(token TEXT PRIMARY KEY, item TEXT, predi
 
 
 class Ledger:
-    """Each lease owns one DOI, concurrency slots and at most one success reservation.
+    """Each lease owns one DOI and at most one success reservation.
 
     Only start()/observe() record access. Only verified institutional PDFs settle
     volume. Each method runs a short independent transaction, never browser I/O.
@@ -368,13 +372,12 @@ class Ledger:
     def wait(self, db, scope, rule, now, token=""):
         pause = db.execute("SELECT until,reason FROM pauses WHERE scope=? AND until>?", (scope, now)).fetchone()
         result = Wait(*pause) if pause else Wait(now, "")
-        active = db.execute("SELECT count(*) FROM slots WHERE scope=? AND token!=?", (scope, token)).fetchone()[0]
         if scope.startswith("site:") and db.execute(
                 "SELECT 1 FROM slots WHERE scope=? AND token!=?", ("verify:"+scope[5:], token)).fetchone():
             return Wait(float("inf"), "人工验证")
-        if active >= rule.get("max_active", 1):
-            return Wait(float("inf"), "并发占满")
         horizon = max([rule.get("min_gap_seconds", 0), *(w["seconds"] for w in rule.get("windows", []))])
+        if not horizon:
+            return result
         times = [r[0] for r in db.execute(
             "SELECT ts FROM attempts WHERE scope=? AND ts>? AND token!=? ORDER BY ts DESC",
             (scope, now-horizon, token))]
@@ -382,8 +385,8 @@ class Ledger:
             result = Wait(times[0]+rule["min_gap_seconds"], "最小间隔")
         for window in rule.get("windows", []):
             _, ready = usage(times, window, now)
-            if ready > result.until:
-                result = Wait(ready, "访问窗口")
+            if ready > now:
+                result = Wait(max(ready, result.until), "访问窗口", skip=True)
         return result
 
     def volumes(self, db, site, uid, now, token=""):
@@ -416,12 +419,12 @@ class Ledger:
             ready = max(v[3] for v in volumes)
             if ready > now:
                 if ready < earliest.until:
-                    earliest = Wait(ready, "成功下载配额已满")
+                    earliest = Wait(ready, "成功下载配额已满", skip=True)
                 continue
             if any(used + held >= w["max"] for w, used, held, _ in volumes):
-                return "", Wait(float("inf"), "等待在途下载结算")
+                return "", Wait(float("inf"), "等待在途下载结算", skip=True)
             scope = "school:" + info["institution"]
-            wait = self.wait(db, scope, self.policy.schools.get(info["institution"], {"max_active": 1}), now, token)
+            wait = self.wait(db, scope, self.policy.schools.get(info["institution"], {}), now, token)
             return uid, wait
         # All accounts have settled their full window. Start at the head on reset.
         if names and not pinned and not self.policy.account and not self.policy.institution:
@@ -437,26 +440,25 @@ class Ledger:
         return candidates.pop() if len(candidates) == 1 else UNKNOWN
 
     def claim(self, doi, journal="", hint="", *, authenticated=True):
-        """Reserve all slots, including the final account place, or change no article state."""
+        """Atomically claim the DOI and check the remaining download budget."""
         doi = re.sub(r"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)", "", doi.strip().casefold())
         item = hashlib.sha256(doi.encode()).hexdigest()
         token = uuid.uuid4().hex
         with self.transaction() as (db, now):
             self._reap(db, now)
             site = self.policy.host(hint) if hint else self.predict(db, journal, now)
-            if site == UNKNOWN and self.policy.strict:
-                return Wait(float("inf"), "等待确认期刊域名")
             if db.execute("SELECT 1 FROM leases WHERE item=?", (item,)).fetchone():
                 return Wait(float("inf"), "同篇正在处理")
             scopes = {"global": self.policy.global_rule, **self.policy.scopes(site)}
-            wait = max((self.wait(db, key, rule, now) for key, rule in scopes.items()), key=lambda w: w.until)
-            if wait.until > now:
+            wait = max((self.wait(db, key, rule, now) for key, rule in scopes.items()), key=Wait.priority)
+            if wait.skip:
                 return wait
             uid = ""
             if authenticated and site != UNKNOWN:
-                uid, wait = self.choose(db, site, item, now)
-                if wait.until > now:
-                    return wait
+                uid, account_wait = self.choose(db, site, item, now)
+                wait = max((wait, account_wait), key=Wait.priority)
+            if wait.until > now:
+                return wait
             db.execute("INSERT INTO leases VALUES(?,?,?,?,?,?,?,NULL,NULL)",
                        (token, item, self.owner, now+90, site, uid, None))
             self.reserve(db, token, scopes)
@@ -494,7 +496,7 @@ class Ledger:
                 entries = [r for r in rows if site in r["actual"].split(",") or
                            (not r["actual"] and site == r["predicted"])]
                 scopes = {"global": self.policy.global_rule, **self.policy.scopes(site)}
-                wait = max((self.wait(db, s, rule, now) for s, rule in scopes.items()), key=lambda w: w.until)
+                wait = max((self.wait(db, s, rule, now) for s, rule in scopes.items()), key=Wait.priority)
                 common = dict(site=site, started=sum(r["attempts"] for r in entries),
                               successful=sum(r["status"] == "downloaded" for r in entries),
                               failed=sum(r["status"] == "failed" for r in entries),
@@ -512,7 +514,7 @@ class Ledger:
                     for w, used, held, ready in self.volumes(db, site, uid, now):
                         key = self.policy.ids[uid]
                         school = self.wait(db, "school:"+key, self.policy.schools.get(key, {}), now)
-                        shared = max((wait, school), key=lambda w: w.until)
+                        shared = max((wait, school), key=Wait.priority)
                         reason = shared.reason
                         if ready > now:
                             reason = "成功下载配额已满"
@@ -571,11 +573,11 @@ class Attempt:
         with self.ledger.transaction() as (db, now):
             self.check(db, now)
             scopes = {"global": self.policy.global_rule, **self.policy.scopes(self.site)}
-            for scope, rule in scopes.items():
-                wait = self.ledger.wait(db, scope, rule, now, self.token)
-                if wait.until > now:
-                    self.waiting = wait
-                    raise Deferred
+            wait = max((self.ledger.wait(db, scope, rule, now, self.token) for scope, rule in scopes.items()),
+                       key=Wait.priority)
+            if wait.until > now:
+                self.waiting = wait
+                raise Deferred
             db.execute("UPDATE leases SET file=?,started=? WHERE token=?", (str(self.file), now, self.token))
             db.execute("INSERT INTO attempts_log VALUES(?,?,?,?,?,?)",
                        (self.token, self.item, self.site, "", now, "active"))
@@ -596,24 +598,25 @@ class Attempt:
                 if not self.touched:
                     for scope in old.keys()-scopes.keys():
                         db.execute("DELETE FROM slots WHERE token=? AND scope=?", (self.token, scope))
-                        if self.site != UNKNOWN:
-                            db.execute("DELETE FROM attempts WHERE token=? AND scope=?", (self.token, scope))
+                        db.execute("DELETE FROM attempts WHERE token=? AND scope=?", (self.token, scope))
                 additions = {s: rule for s, rule in scopes.items() if not db.execute(
                     "SELECT 1 FROM slots WHERE token=? AND scope=?", (self.token, s)).fetchone()}
                 wait = max((self.ledger.wait(db, s, rule, now, self.token) for s, rule in additions.items()),
-                           key=lambda w: w.until, default=Wait(now, ""))
+                           key=Wait.priority, default=Wait(now, ""))
                 self.ledger.reserve(db, self.token, scopes)
-                self.ledger.record(db, self.token, scopes, now)
+                # Repeated redirects to a full window must not extend it indefinitely.
+                if not wait.skip:
+                    self.ledger.record(db, self.token, scopes, now)
                 if wait.until > now:
                     self.waiting = wait
                 if not self.bound:
                     self.uid = ""
                 db.execute("UPDATE leases SET site=?,account=? WHERE token=?", (site, self.uid, self.token))
-                if (self.authenticated or self.bound) and not self.waiting:
+                if (self.authenticated or self.bound) and not wait.skip:
                     uid, wait = self.ledger.choose(db, site, self.item, now, self.token,
                                                    pinned=self.uid if self.bound else None)
                     if wait.until > now:
-                        self.waiting = wait
+                        self.waiting = max((self.waiting or wait, wait), key=Wait.priority)
                     elif self.bound and uid != self.uid:
                         self.waiting = Wait(float("inf"), "需核对跨站机构授权")
                     else:
@@ -671,14 +674,14 @@ class Attempt:
                     self.uid = uid
                 school = self.policy.ids.get(self.uid, fallback.key)
                 scope = "school:" + school
-                rule = self.policy.schools.get(school, {"max_active": 1})
+                rule = self.policy.schools.get(school, {})
                 waits = [wait, self.ledger.wait(db, scope, rule, now, self.token)]
                 for key in self.policy.scopes(self.site):
                     # The current article already owns its site and group slots.
                     pause = db.execute("SELECT until,reason FROM pauses WHERE scope=? AND until>?", (key, now)).fetchone()
                     if pause:
                         waits.append(Wait(*pause))
-                self.waiting = max(waits, key=lambda w: w.until)
+                self.waiting = max(waits, key=Wait.priority)
                 if self.waiting.until <= now:
                     self.waiting = None
                     self.ledger.reserve(db, self.token, [scope])
@@ -771,7 +774,7 @@ def page_event(page):
     if not host:
         return
     site = publisher(host, task.policy)
-    challenge = bool(page.get("challenge") or page.get("manualVerification"))
+    challenge = bool(page.get("challenge"))
     status = page.get("quotaStatus") or 0
     with task.response_lock:
         if host in task.responses:

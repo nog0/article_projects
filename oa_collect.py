@@ -149,11 +149,8 @@ def collect_remaining(csv_path, *, output=None, sources_dir=None, debug_port=DEF
     paid_items = set()
     counts = Counter()
     if test:
-        if sources_dir is None:
-            parent = stage_output(WORKSPACE, "module3-test", csv_path).parent
-        else:
-            parent = sources
-            parent.mkdir(parents=True, exist_ok=True)
+        parent = WORKSPACE / "test_downloads" if sources_dir is None else sources
+        parent.mkdir(parents=True, exist_ok=True)
         destination = Path(mkdtemp(prefix="module3-test-", dir=parent))
         print(f"模块 3 测试 PDF 目录 {destination}", flush=True)
         staging = nullcontext(destination)
@@ -248,7 +245,7 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
                         help=f"并发浏览器数，每个浏览器使用独立临时用户数据目录，默认 {DEFAULT_WORKERS}")
     parser.add_argument("--serial", action="append", default=[], help="只处理指定序号，可重复传入")
-    parser.add_argument("--test", action="store_true", help="测试下载，PDF 仅保存到独立测试目录")
+    parser.add_argument("--test", action="store_true", help="测试下载，每次在 test_downloads/ 或 --sources-dir 下新建独立目录")
     parser.add_argument("--institution", type=institution_key, choices=INSTITUTIONS,
                         help="机构登录方式，默认 fudan（复旦大学），szu 为深圳大学")
     parser.add_argument("--save-login", action="store_true", help="交互保存所选机构的账号密码到本机 JSON 配置")

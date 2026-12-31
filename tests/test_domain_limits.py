@@ -29,8 +29,8 @@ class LimitsTest(unittest.TestCase):
         self.path = self.root / "limits.json"
         self.cfg = {
             "version": 1, "max_idle_seconds": 0,
-            "global": {"max_active": 10, "min_gap_seconds": 0},
-            "default": {"max_active": 5, "min_gap_seconds": 0, "windows": []},
+            "global": {"min_gap_seconds": 0},
+            "default": {"min_gap_seconds": 0, "windows": []},
             "accounts": {a: {"id": "user-"+a, "institution": "fudan"} for a in "abc"},
             "sites": {SITE: {"aliases": ["www.example.org", "pdf.example.org"],
                              "account_order": list("abc"), "per_account": {
@@ -237,7 +237,7 @@ class LimitsTest(unittest.TestCase):
         received = tab.driver.event_handlers["Network.responseReceived"]
         response = dict(status=429, url="https://example.org/paper", headers={"Retry-After":"4500"})
         received(type="Script", response=response)
-        limits.page_event(dict(quotaHost=SITE, challenge=False, manualVerification=None))
+        limits.page_event(dict(quotaHost=SITE, challenge=False))
         self.assertFalse(task.verifying)
         received(type="Document", response=response)
         with self.assertRaises(limits.Deferred):
@@ -259,23 +259,116 @@ class LimitsTest(unittest.TestCase):
         task.finish("deferred")
         with ledger.transaction() as (db,now):
             self.assertEqual(ledger.predict(db,"777",now), limits.UNKNOWN)
-        self.assertEqual(ledger.claim("more",hint=SITE).until,self.now+1000)
+        self.assertEqual(ledger.claim("more",hint=SITE).until, self.now+990)
         self.assertEqual(ledger.claim("more",hint="other.org").site,"other.org")
 
-    def test_unknown_serial_and_strict(self):
-        first = self.ledger.claim("one","555")
-        self.assertIsInstance(self.ledger.claim("two","555"),limits.Wait)
-        first.start(self.root/"x.pdf")
-        first.observe(SITE,confirmed=True)
+    def test_unknown_jobs_run_together_and_learn_route(self):
+        first = self.ledger.claim("one", "555")
+        second = self.ledger.claim("two", "555")
+        first.start(self.root / "one.pdf")
+        second.start(self.root / "two.pdf")
+        first.observe(SITE, confirmed=True)
         first.finish("paid")
-        self.assertEqual(self.ledger.claim("two","555").site,SITE)
-        self.now += 100
-        self.cfg["unknown"] = {"mode":"strict"}
-        self.assertIsInstance(self.make().claim("three","556"), limits.Wait)
+        second.finish("failed")
+        self.assertEqual(self.ledger.claim("three", "555").site, SITE)
+
+    def test_workers_take_next_article_while_first_is_busy(self):
+        from collections import Counter
+        from threading import Event
+        from limited_collection import collect
+
+        self.cfg["sites"][SITE]["per_account"]["windows"][0]["max"] = 3
+        policy = self.make().policy
+        jobs = [(dict(item=i, nlm_id="123"), str(i), f"10.1234/{i}", "", "no") for i in range(3)]
+        first_started, third_started = Event(), Event()
+        browsers = {}
+
+        class Browser:
+            browser = webvpn_session = None
+
+            def __init__(self, port):
+                pass
+
+            def open(self):
+                self.browser = object()
+
+            def close(self):
+                self.browser = None
+
+        def download(browser, doi, resolver, destination, **kwargs):
+            task = limits.CURRENT.get()
+            task.observe(SITE, confirmed=True)
+            task.login(FUDAN)
+            browsers[doi] = browser
+            if doi.endswith("/0"):
+                first_started.set()
+                self.assertTrue(third_started.wait(5))
+            elif doi.endswith("/1"):
+                self.assertTrue(first_started.wait(5))
+            else:
+                third_started.set()
+            destination.write_bytes(PDF)
+            return destination, False
+
+        counts = Counter()
+        collect(policy, jobs, {i: {} for i in range(3)}, self.root, self.root / "archive",
+                FUDAN, 2, 9222, (0, 0), counts, set(), True, Browser, download, 90)
+        self.assertEqual(counts["downloaded"], 3)
+        self.assertIsNot(browsers["10.1234/0"], browsers["10.1234/1"])
+        self.assertIs(browsers["10.1234/1"], browsers["10.1234/2"])
+
+    def test_last_pending_pdf_skips_without_waiting_for_settlement(self):
+        from limited_collection import Queue
+
+        self.cfg["sites"][SITE]["min_gap_seconds"] = 30
+        ledger = self.make(account="a")
+        held = self.take("first", ledger)
+        jobs = [({"item": i}, str(i), str(i), "", "no") for i in range(2)]
+        queue = Queue(ledger, jobs, {0: {"publisher_url": "https://www.example.org/paper"}, 1: {}},
+                      lambda row: False)
+        job, task = queue.next()
+        self.assertEqual(job[1], "1")
+        self.assertEqual(queue.rows[0]["reason"], "等待在途下载结算")
+        task.start(self.root / "second.pdf")
+        with self.assertRaises(limits.Deferred):
+            task.observe(SITE, confirmed=True)
+        task.finish("deferred")
+        queue.done(job, task, "deferred")
+        held.finish("failed")
+        self.assertFalse(queue.pending)
+        self.assertEqual(queue.rows[1]["reason"], "等待在途下载结算")
+
+    def test_full_window_skips_predicted_and_redirected_jobs(self):
+        from limited_collection import Queue
+
+        self.cfg["max_idle_seconds"] = 300
+        self.cfg["sites"][SITE]["windows"] = [{"seconds": 3600, "max": 1}]
+        ledger = self.make()
+        self.take("used", ledger).finish("downloaded")
+        jobs = [({"item": i, "nlm_id": journal}, str(i), str(i), "", "no")
+                for i, journal in enumerate(["123", "555", "666"])]
+        queue = Queue(ledger, jobs, {i: {} for i in range(3)}, lambda row: False)
+        job, task = queue.next()
+        self.assertEqual(job[1], "1")
+        self.assertEqual(queue.rows[0]["attempts"], 0)
+        self.assertEqual(queue.rows[0]["reason"], "访问窗口")
+        task.start(self.root / "redirect.pdf")
+        queue.rows[1]["attempts"] += 1
+        with self.assertRaises(limits.Deferred):
+            task.observe(SITE, confirmed=True)
+        task.finish("deferred")
+        queue.done(job, task, "deferred")
+        self.assertEqual(queue.rows[1]["actual"], SITE)
+        self.assertEqual(queue.rows[1]["reason"], "访问窗口")
+        self.assertEqual([job[1] for job in queue.pending], ["2"])
+        with ledger.transaction() as (db, now):
+            self.assertEqual(db.execute("SELECT count(*) FROM attempts WHERE scope=?",
+                                        ("site:" + SITE,)).fetchone()[0], 1)
+            self.assertEqual(ledger.wait(db, "site:"+SITE, ledger.policy.sites[SITE], now).until,
+                             self.now + 3600)
 
     def test_ready_first_and_strict(self):
         from limited_collection import Queue
-        self.cfg["default"]["max_active"] = 1
         self.cfg["journals"]["124"] = "other.org"
         jobs = [({"item":i, "nlm_id":journal}, str(i), str(i), "url", "yes")
                 for i, journal in enumerate(["123","123","124"])]
@@ -365,7 +458,7 @@ print(type(result).__name__)
     def test_policy_change_does_not_release_active_owner(self):
         with self.ledger as first:
             task = self.take("test", first)
-            self.cfg["default"]["max_active"] = 7
+            self.cfg["max_idle_seconds"] = 7
             with self.assertRaises(RuntimeError):
                 self.make()
             task.finish("failed")
@@ -534,7 +627,7 @@ print(type(result).__name__)
             self.assertIn(limits.publisher(host, policy), policy.sites)
         self.assertEqual(policy.host("pdf.sciencedirectassets.com"), "sciencedirect.com")
         self.assertEqual(policy.sites["jnccn.org"]["min_gap_seconds"], 180)
-        self.assertEqual(policy.global_rule["max_active"], 4)
+        self.assertEqual(policy.global_rule, {})
         self.assertEqual(oa_collect.DEFAULT_WORKERS, 4)
         self.assertEqual(set(policy.accounts), {"fudan", "szu"})
         self.assertEqual(policy.roster("sciencedirect.com"), ["szu", "fudan"])

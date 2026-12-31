@@ -10,9 +10,9 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 import domain_limits
 from browser_pdf import (ONE_TRUST_COOKIE_JS, PAGE_STATE_JS, PAGE_TIMEOUT, VERIFICATION_TIMEOUT,
                          ArticleMismatchError, InstitutionalSubscriptionError, PaidAccessError,
-                         PdfReturnedToArticleError, VerificationTimeoutError, collect_pdf, manual_verification_label,
+                         PdfReturnedToArticleError, VerificationTimeoutError, collect_pdf,
                          open_new_tab)
-from cloudflare_click import CloudflareClicker, focus_tab
+from cloudflare_click import CloudflareClicker, close_tab, focus_tab
 from doi_collect import (AACR_WEBVPN_DOI_PAGE_STATE, AJR_HOSTS, ATYPON_DOI_JS, ASCO_HOSTS, ASH_ARTICLE_JS, ASH_HOSTS,
                          AUA_HOSTS, DOI_PAGE_STATE, ELSEVIER_JOURNAL_ARTICLE_JS, ELSEVIER_SUBSCRIPTION_JOURNAL_HOSTS,
                          FUDAN_WEBVPN_ORIGIN, INSTITUTION_DOI_PAGE_STATE, JACC_HOSTS, JAMA_HOSTS, JAMA_WEBVPN_DOI_PAGE_STATE,
@@ -732,7 +732,7 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
     password_login = PasswordLogin(school)
     manual_login = f"完成{school.chinese}统一身份认证"
 
-    def wait_for_manually(tab, step):
+    def wait_for_manually(tab, step, *, focus=True):
         nonlocal waiting_for, manual_tab, manual_deadline, verification_clicker, verification_tab_id
         if waiting_for == step and manual_tab == tab.tab_id:
             return
@@ -741,7 +741,8 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
         manual_deadline = None if step == SZU_VERIFICATION_PROMPT else monotonic() + VERIFICATION_TIMEOUT
         verification_clicker = None
         verification_tab_id = None
-        focus_tab(browser, tab)
+        if focus:
+            focus_tab(browser, tab)
         limit = f"，最多等待 {VERIFICATION_TIMEOUT} 秒" if manual_deadline is not None else ""
         print(f"{doi} 请在 Chrome 中{step}{limit}。", flush=True)
 
@@ -781,14 +782,15 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                         elsevier_journal_auth_tab = tab.tab_id
                     if wiley_sso_started:
                         wiley_login_seen = True
-                    step = manual_login
+                    step = None
                     if school == SZU and (waiting_for == SZU_VERIFICATION_PROMPT or host in SZU_MANUAL_HOSTS
                                           or tab.run_js(_SZU_VERIFICATION, timeout=4)):
                         step = SZU_VERIFICATION_PROMPT
-                    elif host == school.login_host:
-                        password_login.try_submit(tab)
-                    wait_for_manually(tab, step)
-                    manual_seen = True
+                    elif host == school.login_host and password_login.try_submit(tab) == "manual":
+                        step = manual_login
+                    if step is not None:
+                        wait_for_manually(tab, step)
+                        manual_seen = True
                     break
                 if webvpn_url:
                     if host != FUDAN_WEBVPN_HOST or urlsplit(tab.url).netloc != FUDAN_WEBVPN_HOST:
@@ -834,15 +836,10 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                     inspected = True
                     state, control = result if isinstance(result, list) else (result, None)
                     domain_limits.page_event(state)
-                    manual_verification = state.get("manualVerification")
-                    if manual_verification:
-                        if waiting_for not in {manual_login, SZU_VERIFICATION_PROMPT}:
-                            wait_for_manually(tab, f"完成 {manual_verification_label(manual_verification)}")
-                            manual_seen = True
-                        break
                     if state["challenge"]:
                         if waiting_for not in {manual_login, SZU_VERIFICATION_PROMPT}:
-                            wait_for_manually(tab, "完成人机验证")
+                            # The clicker activates the window before each attempt.
+                            wait_for_manually(tab, "完成人机验证", focus=False)
                             manual_seen = True
                             if verification_clicker is None or verification_tab_id != tab.tab_id:
                                 verification_clicker = CloudflareClicker(tab, browser, doi)
@@ -1012,8 +1009,15 @@ def collect_article(browser, doi, resolver, destination, *, record_sources=None,
         raise CancelledError()
     existing_tabs = set(browser.tab_ids)
     elsevier_subscription_journal = False
+    tab = None
     try:
-        tab = open_new_tab(browser)
+        # Reuse the browser's work tab across articles. Opening a foreground
+        # tab for every article hands the browser window to that worker.
+        tabs = browser.get_tabs()
+        tab = tabs[0] if tabs else open_new_tab(browser)
+        # The access loop treats tabs outside existing_tabs as this article's
+        # windows. The reused work tab belongs to this article.
+        existing_tabs.discard(tab.tab_id)
         webvpn_url = None
         try:
             return collect_pdf(resolver, destination, page_script=school.script(_DOI_ACCESS_PAGE), article_id=doi, tab=tab,
@@ -1064,8 +1068,9 @@ def collect_article(browser, doi, resolver, destination, *, record_sources=None,
                 tab = portal_tab if portal_tab is not None else open_new_tab(browser)
                 if reuse_webvpn:
                     print(f"{doi} 复用当前浏览器的复旦 WebVPN 门户。", flush=True)
-                with suppress(PageDisconnectedError):
-                    publisher_tab.close()
+                if tab.tab_id != publisher_tab.tab_id:
+                    with suppress(PageDisconnectedError):
+                        close_tab(publisher_tab)
             tab = _wait_for_publisher_access(browser, resolver, doi, existing_tabs, initial=tab,
                                              navigate=not isinstance(error, (PaidAccessError, PdfReturnedToArticleError)),
                                              stopped=stopped, webvpn_url=webvpn_url, webvpn_session=webvpn_session,
@@ -1102,17 +1107,21 @@ def collect_article(browser, doi, resolver, destination, *, record_sources=None,
             raise ElsevierJournalSubscriptionError(str(error)) from error
         raise
     finally:
-        for tab in browser.get_tabs():
-            if tab.tab_id in existing_tabs:
-                continue
-            with suppress(PageDisconnectedError):
-                if webvpn_session is not None and webvpn_session.portal is not None:
-                    portal_id, portal_url = webvpn_session.portal
-                    if tab.tab_id == portal_id:
-                        if tab.url == portal_url:
-                            continue
-                        webvpn_session.portal = None
-                tab.close()
+        if tab is not None:
+            # The tab used for this article becomes the next article's work tab.
+            current_tabs = browser.get_tabs()
+            keep_id = tab.tab_id
+            if not any(page.tab_id == keep_id for page in current_tabs):
+                keep_id = current_tabs[0].tab_id if current_tabs else None
+            for page in current_tabs:
+                if page.tab_id == keep_id:
+                    continue
+                with suppress(PageDisconnectedError):
+                    if webvpn_session is not None and webvpn_session.portal is not None:
+                        portal_id, _ = webvpn_session.portal
+                        if page.tab_id == portal_id:
+                            webvpn_session.portal = None
+                    close_tab(page)
 
 
 def collect_remaining(csv_path, **options):

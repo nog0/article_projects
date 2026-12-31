@@ -51,7 +51,7 @@ class Queue:
         self.delays = {}
         self.access = set()
         for job in jobs:
-            row, serial, doi, _, _ = job
+            row, serial, doi, resolver, _ = job
             key = doi.strip().casefold()
             if key in seen:
                 continue
@@ -60,9 +60,9 @@ class Queue:
             serials.add(serial)
             seen.add(key)
             citation = citations[row["item"]]
-            for field in ("article_url", "publisher_url", "pdf_url"):
+            for field in ("article_url", "publisher_url", "pdf_url", "resolver"):
                 try:
-                    url = urlsplit(citation.get(field, ""))
+                    url = urlsplit(resolver if field == "resolver" else citation.get(field, ""))
                     host = limits.publisher(url.hostname, self.policy)
                 except ValueError:
                     continue
@@ -106,21 +106,24 @@ class Queue:
                     site = hint or routes.get(journal, limits.UNKNOWN)
                     if not record["attempts"]:
                         record["predicted"] = site
-                    if site in blocked:
-                        wait = blocked[site]
-                        record.update(reason=wait.reason, next_at=limits.utc(wait.until))
+                    if self.exists(row):
+                        record.update(status="existing", reason="", next_at="")
+                        self.pending.remove(job)
                         continue
-                    result = self.delays.get(serial)
+                    # Open articles and authenticated articles can have different budgets.
+                    authenticated = access != "yes" or serial in self.access
+                    key = (site, authenticated)
+                    result = self.delays.get(serial) or blocked.get(key)
                     if not result or result.until <= now:
-                        if self.exists(row):
-                            record.update(status="existing", reason="", next_at="")
-                            self.pending.remove(job)
-                            continue
-                        result = self.ledger.claim(doi, journal, hint or "", authenticated=access != "yes" or serial in self.access)
+                        result = self.ledger.claim(doi, journal, hint or "", authenticated=authenticated)
+                        if isinstance(result, limits.Wait) and result.reason != "同篇正在处理" and site != limits.UNKNOWN:
+                            blocked[key] = result
                     if isinstance(result, limits.Wait):
                         record.update(reason=result.reason, next_at=limits.utc(result.until))
+                        if result.skip:
+                            self.pending.remove(job)
+                            continue
                         earliest = min(earliest, result.until)
-                        blocked[site] = result
                         if self.policy.order == "strict":
                             break
                         continue
@@ -137,7 +140,7 @@ class Queue:
                         continue
                     budget = self.policy.idle - (time.monotonic()-self.idle_since)
                     if budget <= 0 or (earliest == float("inf") and all(
-                            w.reason in {"等待确认期刊域名", "指定账号未获该站授权", "无匹配的授权账号", "人工验证"}
+                            w.reason in {"指定账号未获该站授权", "无匹配的授权账号", "人工验证"}
                             for w in blocked.values())):
                         return
                     delay = min(budget, delay)
@@ -156,7 +159,7 @@ class Queue:
                 record["institution"] = task.school
             if task.waiting:
                 record.update(reason=task.waiting.reason, next_at=limits.utc(task.waiting.until))
-            if status == "deferred" and not self.stopped.is_set():
+            if status == "deferred" and not self.stopped.is_set() and not (task.waiting and task.waiting.skip):
                 if task.site != limits.UNKNOWN:
                     self.hints[serial] = task.site
                 if task.bound or task.paid:

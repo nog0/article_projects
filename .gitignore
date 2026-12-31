@@ -1,6 +1,7 @@
 /.venv/
 /.local/
 /sources/
+/test_downloads/
 /runs/
 /.oa-run-*/
 .oa-partials/

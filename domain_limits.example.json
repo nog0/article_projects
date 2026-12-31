@@ -2,13 +2,7 @@
   "version": 1,
   "order": "ready_first",
   "max_idle_seconds": 300,
-  "unknown": {
-    "mode": "serial",
-    "max_active": 1,
-    "min_gap_seconds": 60
-  },
   "default": {
-    "max_active": 1,
     "min_gap_seconds": 180,
     "windows": [
       {
@@ -19,7 +13,6 @@
   },
   "groups": {
     "elsevier": {
-      "max_active": 1,
       "min_gap_seconds": 120,
       "windows": [
         {
@@ -65,7 +58,6 @@
     },
     "example.org": {
       "windows": [],
-      "max_active": 1,
       "account_order": [
         "a",
         "b",
@@ -97,7 +89,6 @@
     }
   },
   "global": {
-    "max_active": 2,
     "min_gap_seconds": 5
   }
 }
