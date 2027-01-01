@@ -119,9 +119,10 @@ function wileyArticle(expectedDoi, findControl, isShown, normalize) {
         return {doi: articleDoi, reader: true, denied: true, institution};
     }
 
-    const dialog = document.querySelector('.osano-cm-dialog:not(.osano-cm-dialog--hidden)');
-    if (isShown(dialog)) {
-        const consent = findControl(dialog.querySelectorAll('button.osano-cm-deny'), /^deny non-essential$/i);
+    const dialog = [...document.querySelectorAll('.osano-cm-dialog:not(.osano-cm-dialog--hidden)')].find(isShown);
+    if (dialog) {
+        const consent = [...dialog.querySelectorAll('button.osano-cm-deny')].find(button =>
+            isShown(button) && !button.matches(':disabled, [aria-disabled="true"]'));
         if (consent) return {doi: articleDoi, cookiePrompt: true, consent};
     }
     if (format === 'epdf' || format === 'pdf') {
@@ -246,12 +247,13 @@ function elsevierSubscriptionArticle(findControl, isClickable, normalize) {
 ATYPON_DOI_JS = r"""
 const isScience = /^(?:www\.)?science\.org$/i.test(location.hostname);
 function scienceCookie(clickable) {
-    const deny = document.querySelector('button.osano-cm-deny');
-    if (clickable(deny) && /^deny non-essential$/i.test(deny.innerText.trim())) {
-        return {step: 'cookie_settings', control: deny};
+    const dialog = [...document.querySelectorAll('.osano-cm-dialog:not(.osano-cm-dialog--hidden)')].find(clickable);
+    if (dialog) {
+        const deny = [...dialog.querySelectorAll('button.osano-cm-deny')].find(clickable);
+        if (deny) return {step: 'cookie_settings', control: deny};
+        const close = [...dialog.querySelectorAll('button.osano-cm-dialog__close')].find(clickable);
+        if (close) return {step: 'cookie_confirm', control: close};
     }
-    const close = document.querySelector('button.osano-cm-dialog__close[aria-label="Close this consent banner" i]');
-    if (clickable(close)) return {step: 'cookie_confirm', control: close};
     return oneTrustCookie();
 }
 
@@ -934,10 +936,10 @@ if (isSpringerLink || natureHost(location.hostname)) {
 
 const webvpnArticle = institutionalDownload && location.origin === """ + repr(FUDAN_WEBVPN_ORIGIN) + """;
 const rsnaOrigin = 'https://""" + RSNA_HOST + """';
-const proxyRoute = webvpnArticle && location.pathname.match(/^(\\/https\\/[^/]+)\\/doi\\/(?:[a-z]+\\/)?10\\.(1148|1016)\\//i);
+const proxyRoute = webvpnArticle && location.pathname.match(/^(\\/https\\/[^/]+)\\/doi\\/(?:[a-z]+\\/)?10\\.1016\\//i);
 const isJaccOrigin = origin => /^https:\\/\\/(?:www\\.)?jacc\\.org$/i.test(origin);
-const jacc = isJaccOrigin(location.origin) || proxyRoute?.[2] === '1016';
-if (location.origin === rsnaOrigin || jacc || proxyRoute) {
+const jacc = isJaccOrigin(location.origin) || Boolean(proxyRoute);
+if (location.origin === rsnaOrigin || jacc) {
     const prefix = proxyRoute ? proxyRoute[1] : '';
     const article = atyponDoiPage(location.pathname.slice(prefix.length));
     if (!article || page.forbidden) return page;

@@ -1,10 +1,12 @@
 """Offline quota and Chrome dispatch tests. Never contact a publisher."""
 import csv
+import io
 import json
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -140,6 +142,94 @@ class LimitsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.make()
 
+    def test_journal_order_is_applied_at_landing_and_shares_site_budget(self):
+        from browser_pdf import PaidAccessError
+
+        self.cfg["sites"][SITE]["journals"] = {
+            "123": {"account_order": ["b", "a"]},
+            "001a": {"account_order": []},
+            "456": {},
+        }
+        ledger = self.make()
+        first = ledger.claim("override", "123")
+        self.assertEqual(first.uid, "")
+        first.start(self.root / "a.pdf")
+        first.observe("www.example.org", confirmed=True)
+        self.assertEqual(first.uid, "user-b")
+        first.login(FUDAN)
+        first.finish("downloaded")
+        self.assertEqual(self.take("shared", ledger).uid, "user-a")
+        public = ledger.claim("open", "001A", SITE)
+        public.start(self.root / "open.pdf")
+        public.observe(SITE, confirmed=True)
+        self.assertFalse(public.uid)
+        with self.assertRaises(PaidAccessError):
+            public.login(FUDAN)
+        public.finish("paid")
+        self.assertEqual(ledger.policy.roster(SITE, "456"), list("abc"))
+        self.assertEqual(ledger.policy.roster(SITE, "missing"), list("abc"))
+
+    def test_open_article_resolves_order_once_per_landing_and_checks_live_quota(self):
+        self.cfg["sites"][SITE]["journals"] = {"123": {"account_order": ["b", "a"]}}
+        ledger = self.make()
+        policy = ledger.policy
+        with patch.object(policy, "account_order", wraps=policy.account_order) as lookup:
+            task = ledger.claim("public", "123", authenticated=False)
+            task.start(self.root / "public.pdf")
+            lookup.assert_not_called()
+            task.observe("www.example.org", confirmed=True)
+            task.observe("pdf.example.org", confirmed=True)
+            lookup.assert_called_once_with(SITE, "123")
+            self.assertFalse(task.uid)
+            # Another worker consumes the first account's last download after landing.
+            self.take("other", ledger).finish("downloaded")
+            lookup.reset_mock()
+            task.login(FUDAN)
+            self.assertEqual(task.bound_uid, "user-a")
+            task.finish("downloaded")
+            lookup.assert_not_called()
+
+    def test_journal_login_isolation_and_default_priority(self):
+        self.cfg["sites"][SITE]["journals"] = {"123": {"account_order": ["b", "a"]}}
+        ledger = self.make()
+        task = ledger.claim("reuse", "123")
+        task.start(self.root / "reuse.pdf")
+        task.session_uid = "user-b"
+        task.school = FUDAN.key
+        task.observe(SITE, confirmed=True)
+        self.assertEqual(task.bound_uid, "user-b")
+        task.finish("downloaded")
+        other = ledger.claim("default", "456", SITE)
+        other.start(self.root / "default.pdf")
+        other.session_uid = "user-b"
+        other.school = FUDAN.key
+        with self.assertRaises(limits.Deferred):
+            other.observe(SITE, confirmed=True)
+        self.assertTrue(other.switch_account)
+        self.assertEqual(other.uid, "user-a")
+        other.finish("deferred")
+
+    def test_landing_domain_controls_journal_login(self):
+        self.cfg["sites"][SITE]["journals"] = {"123": {"account_order": []}}
+        self.cfg["sites"]["other.org"] = {"account_order": ["a"], "per_account":
+                                           self.cfg["sites"][SITE]["per_account"]}
+        ledger = self.make()
+        task = ledger.claim("redirect", "123")
+        task.start(self.root / "redirect.pdf")
+        task.observe("other.org", confirmed=True)
+        self.assertEqual(task.uid, "user-a")
+        task.login(FUDAN)
+        task.finish("downloaded")
+
+    def test_empty_site_order_and_invalid_journal_accounts(self):
+        self.cfg["sites"][SITE] = {"account_order": []}
+        policy = self.make().policy
+        self.assertEqual(policy.account_order(SITE, "123"), [])
+        for invalid in (["ghost"], ["a", "a"], "a", None):
+            self.cfg["sites"][SITE]["journals"] = {"123": {"account_order": invalid}}
+            with self.assertRaises(ValueError):
+                self.make()
+
     def test_runner_and_resume(self):
         self.cfg["sites"][SITE]["account_order"] = ["a"]
         self.make()
@@ -214,6 +304,21 @@ class LimitsTest(unittest.TestCase):
         self.take("one", ledger).finish("downloaded")
         self.assertEqual(self.take("two", ledger, "other.org").uid,"user-a")
         self.assertEqual(ledger.claim("open", hint=SITE, authenticated=False).uid, "")
+
+    def test_unsupported_browser_defers_without_verification_pause(self):
+        task = self.take("unsupported")
+        token = limits.CURRENT.set(task)
+        try:
+            with self.assertRaises(limits.Deferred):
+                limits.page_event(dict(quotaHost="webvpn.fudan.edu.cn", challenge=True,
+                                       unsupportedBrowser=True))
+            self.assertTrue(task.waiting.skip)
+            self.assertIn("浏览器不支持", task.waiting.reason)
+            self.assertFalse(task.verifying)
+        finally:
+            limits.CURRENT.reset(token)
+            task.finish("deferred")
+        self.assertIsInstance(self.ledger.claim("next", hint=SITE), limits.Attempt)
 
     def test_chrome_headers_and_widget(self):
         class Driver:
@@ -324,7 +429,7 @@ class LimitsTest(unittest.TestCase):
         ledger = self.make(account="a")
         held = self.take("first", ledger)
         jobs = [({"item": i}, str(i), str(i), "", "no") for i in range(2)]
-        queue = Queue(ledger, jobs, {0: {"publisher_url": "https://www.example.org/paper"}, 1: {}},
+        queue = Queue(ledger, jobs, {0: {"pdf_url": "https://www.example.org/paper/0"}, 1: {}},
                       lambda row: False)
         job, task = queue.next()
         self.assertEqual(job[1], "1")
@@ -338,6 +443,28 @@ class LimitsTest(unittest.TestCase):
         self.assertFalse(queue.pending)
         self.assertEqual(queue.rows[1]["reason"], "等待在途下载结算")
 
+    def test_article_page_rechecks_unlisted_destination_before_download(self):
+        self.cfg["default"]["windows"] = [{"seconds": 3600, "max": 1}]
+        ledger = self.make()
+        for i in range(2):
+            task = ledger.claim(str(i), "123", hint="other.org")
+            self.assertEqual(task.predicted, SITE)
+            task.start(self.root / f"{i}.pdf")
+            token = limits.CURRENT.set(task)
+            try:
+                page = dict(quotaHost="unlisted.example.org", quotaArticle=True)
+                if i == 0:
+                    limits.page_event(page)
+                    self.assertEqual(task.site, "unlisted.example.org")
+                    task.finish("downloaded")
+                else:
+                    with self.assertRaises(limits.Deferred):
+                        limits.page_event(page)
+                    self.assertTrue(task.waiting.skip)
+                    task.finish("deferred")
+            finally:
+                limits.CURRENT.reset(token)
+
     def test_full_window_skips_predicted_and_redirected_jobs(self):
         from limited_collection import Queue
 
@@ -347,9 +474,11 @@ class LimitsTest(unittest.TestCase):
         self.take("used", ledger).finish("downloaded")
         jobs = [({"item": i, "nlm_id": journal}, str(i), str(i), "", "no")
                 for i, journal in enumerate(["123", "555", "666"])]
-        queue = Queue(ledger, jobs, {i: {} for i in range(3)}, lambda row: False)
+        citations = {0: {"pdf_url": "https://academic.oup.com/paper/0"}, 1: {}, 2: {}}
+        queue = Queue(ledger, jobs, citations, lambda row: False)
         job, task = queue.next()
         self.assertEqual(job[1], "1")
+        self.assertEqual(queue.rows[0]["predicted"], SITE)
         self.assertEqual(queue.rows[0]["attempts"], 0)
         self.assertEqual(queue.rows[0]["reason"], "访问窗口")
         task.start(self.root / "redirect.pdf")
@@ -465,6 +594,18 @@ print(type(result).__name__)
         named = self.make(account="a")
         self.assertEqual(self.take("another",named).uid,"user-a")
 
+    def test_bundled_policies_only_count_successful_pdfs(self):
+        for path in (limits.DEFAULT_POLICY, limits.DEFAULT_POLICY.with_name("domain_limits.test.json")):
+            policy = limits.Policy(path)
+            for rule in [policy.default, *policy.groups.values(), *policy.sites.values()]:
+                self.assertNotIn("windows", rule)
+            for site, rule in policy.sites.items():
+                if site == "pubs.rsna.org":
+                    self.assertFalse(policy.roster(site))
+                    self.assertNotIn("per_account", rule)
+                    continue
+                self.assertTrue(rule["per_account"]["windows"])
+
     def test_summary_contains_no_tokens(self):
         task = self.take("secret-path")
         task.finish("paid")
@@ -520,14 +661,38 @@ print(type(result).__name__)
             limits.CURRENT.reset(ctx)
 
 
-    def test_same_account_reuses_browser_and_cached_download_counts_toward_quota(self):
+    def test_failure_keeps_last_domain_when_tab_disconnects(self):
+        from limited_collection import report_failure
+
+        class ClosedTab:
+            @property
+            def url(self):
+                raise RuntimeError("tab closed")
+
+        task = self.take("lost")
+        task.current_domain = "webvpn.example.org"
+        task.current_tab = ClosedTab()
+        task.last_action = "通过复旦 WebVPN 打开文章"
+        record = {"serial": "8"}
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            report_failure(record, task, RuntimeError("窗口断开 https://example.org/path?token=secret"))
+        task.finish("failed")
+        self.assertEqual(record["current_domain"], "webvpn.example.org")
+        self.assertNotIn("secret", record["error_message"])
+        for field in ("current_domain", "last_action", "error_message"):
+            self.assertIn(record[field], stderr.getvalue())
+
+    def test_same_account_reuses_browser_across_deferral_and_failure_until_quota(self):
         from collections import Counter
         from limited_collection import collect
+        from browser_pdf import ArticleMismatchError
 
         self.cfg["sites"][SITE]["per_account"]["windows"][0]["max"] = 2
         policy = self.make().policy
-        jobs = [(dict(item=i, nlm_id="123"), str(i), f"10.1234/{i}", "", "no") for i in range(3)]
+        jobs = [(dict(item=i, nlm_id="123"), str(i), f"10.1234/{i}", "", "no") for i in range(4)]
+        jobs.insert(2, (dict(item=4, nlm_id="123"), "4", "10.1234/open", "", "yes"))
         sessions = []
+        counts = Counter()
 
         class Browser:
             browser = webvpn_session = None
@@ -544,18 +709,35 @@ print(type(result).__name__)
         def download(browser, doi, resolver, destination, **kwargs):
             task = limits.CURRENT.get()
             task.observe(SITE, confirmed=True)
-            if not task.bound:
+            if doi.endswith("/open"):
+                self.assertFalse(task.bound)
+                self.assertEqual(task.session_uid, "user-a")
+            elif not task.bound:
                 task.login(FUDAN)
             sessions.append((browser, task.bound_uid))
+            if len(sessions) == 1:
+                raise ArticleMismatchError("wrong DOI")
+            if len(sessions) == 2:
+                limits.note_action("Wiley PDF", SimpleNamespace(url="https://login.example.org/page?token=secret"))
+                raise ValueError("invalid PDF") from TimeoutError("PDF 未开始传输，等待 60 秒")
             destination.write_bytes(PDF)
             limits.completed_pdf("", "")
             return destination, False
 
-        collect(policy, jobs, {i: {} for i in range(3)}, self.root, self.root / "archive",
-                FUDAN, 1, 9222, (0, 0), Counter(), set(), True, Browser, download, 90)
-        self.assertEqual([uid for _, uid in sessions], ["user-a", "user-a", "user-b"])
-        self.assertIs(sessions[0][0], sessions[1][0])
-        self.assertIsNot(sessions[1][0], sessions[2][0])
+        collect(policy, jobs, {i: {} for i in range(5)}, self.root, self.root / "archive",
+                FUDAN, 1, 9222, (0, 0), counts, set(), True, Browser, download, 90)
+        self.assertEqual(counts["failed"], 1)
+        self.assertEqual(counts["downloaded"], 4)
+        with (self.root / "article_report.csv").open(encoding="utf-8-sig", newline="") as file:
+            rows = list(csv.DictReader(file))
+        self.assertEqual(rows[0]["current_domain"], "login.example.org")
+        self.assertEqual(rows[0]["last_action"], "Wiley PDF")
+        self.assertIn("TimeoutError: PDF 未开始传输，等待 60 秒", rows[0]["error_message"])
+        self.assertIn("ValueError: invalid PDF", rows[0]["error_message"])
+        self.assertFalse(rows[1]["error_message"])
+        self.assertEqual([uid for _, uid in sessions], ["user-a"] * 3 + ["", "user-a", "user-b"])
+        self.assertTrue(all(browser is sessions[0][0] for browser, _ in sessions[:5]))
+        self.assertIsNot(sessions[4][0], sessions[5][0])
 
     def test_downloaded_then_archive_failed_uses_local_file_on_resume(self):
         from limited_collection import collect
@@ -618,7 +800,7 @@ print(type(result).__name__)
             policy = collect.call_args.kwargs["policy"]
         self.assertEqual(policy.path, Path(limits.__file__).resolve().parent / "config" / "domain_limits.json")
         hosts = ((access.PUBLISHER_HOSTS - access.ELSEVIER_LOGIN_HOSTS) | access.OVID_HOSTS |
-                 access.JAMA_HOSTS | set(access.WEBVPN_DOI_PREFIXES) |
+                 access.JAMA_HOSTS | set(access.WEBVPN_DOI_PREFIXES) | {access.RSNA_HOST} |
                  {"aacrjournals.org", "onlinelibrary.wiley.com", "pathsocjournals.onlinelibrary.wiley.com",
                   "jnm.snmjournals.org", "spj.science.org", "jitc.bmj.com", "jnccn.org", "esmoopen.com",
                   "ingentaconnect.com", "journals.lww.com", "frontiersin.org", "pdf.sciencedirectassets.com"})
@@ -630,10 +812,13 @@ print(type(result).__name__)
         self.assertEqual(policy.global_rule, {})
         self.assertEqual(oa_collect.DEFAULT_WORKERS, 4)
         self.assertEqual(set(policy.accounts), {"fudan", "szu"})
-        self.assertEqual(policy.roster("sciencedirect.com"), ["szu", "fudan"])
+        self.assertEqual(policy.roster("sciencedirect.com"), ["szu"])
         self.assertEqual(policy.roster("onlinelibrary.wiley.com"), ["fudan", "szu"])
         self.assertEqual(policy.roster("aacrjournals.org"), ["fudan"])
+        self.assertNotIn(access.RSNA_HOST, access.WEBVPN_DOI_PREFIXES)
         for site, rule in policy.sites.items():
+            if site == access.RSNA_HOST:
+                continue
             self.assertTrue(policy.roster(site))
             self.assertEqual(rule["per_account"]["windows"], [{"seconds": 3600, "max": 2}])
         self.assertFalse(limits.publisher(access.FUDAN_WEBVPN_HOST, policy))
@@ -667,17 +852,21 @@ print(type(result).__name__)
         fixed = limits.Policy(limits.DEFAULT_POLICY, account="szu")
         self.assertEqual(fixed.roster("onlinelibrary.wiley.com"), ["szu"])
         self.assertEqual(fixed.roster("aacrjournals.org"), [])
-        self.assertEqual(limits.Policy(limits.DEFAULT_POLICY, institution="fudan").roster("sciencedirect.com"), ["fudan"])
+        self.assertEqual(limits.Policy(limits.DEFAULT_POLICY, institution="fudan").roster("sciencedirect.com"), [])
 
 
     def test_builtin_two_hourly_successes_then_third_login_changes_identity(self):
         policy = limits.Policy(limits.DEFAULT_POLICY)
         db_path = self.root / "quota-demo.sqlite3"
-        for host, first, second in (("sciencedirect.com", "szu", "fudan"),
+        for host, first, second in (("sciencedirect.com", "szu", None),
                                     ("academic.oup.com", "fudan", "szu")):
             for i, expected in enumerate((first, first, "", "", second)):
                 ledger = limits.Ledger(policy, db_path, clock=lambda: self.now)
                 task = ledger.claim(host+str(i), hint=host, authenticated=i not in (2, 3))
+                if expected is None:
+                    self.assertIsInstance(task, limits.Wait)
+                    self.assertTrue(task.skip)
+                    continue
                 self.assertIsInstance(task, limits.Attempt)
                 task.start(self.root / f"{i}.pdf")
                 task.observe(host, confirmed=True)
@@ -689,5 +878,5 @@ print(type(result).__name__)
                 self.now += 181
             with ledger.transaction() as (db, now):
                 used = {alias: next(ledger.volumes(db,host,policy.accounts[alias]["id"],now))[1]
-                        for alias in (first,second)}
-                self.assertEqual(used, {first:2,second:1})
+                        for alias in policy.accounts}
+                self.assertEqual(used, {first: 2, "fudan": 0} if second is None else {first: 2, second: 1})

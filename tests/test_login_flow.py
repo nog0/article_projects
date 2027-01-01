@@ -4,7 +4,7 @@ import unittest
 from concurrent.futures import CancelledError
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import fudan_login
 import institution_collect
@@ -65,6 +65,35 @@ class PasswordLoginTests(unittest.TestCase):
 
 
 class LoginFocusTests(unittest.TestCase):
+    def cookie_flow(self, steps):
+        tab = self.tab("https://id.elsevier.com/as/authorization.oauth2")
+        tab.get_frames = lambda *args, **kwargs: []
+        controls = []
+        states = []
+        for action in steps:
+            control = Mock()
+            control.click.return_value = True
+            controls.append(control)
+            states.append([{"action": action, "challenge": False, "startedAt": 1}, control])
+        tab.run_js = Mock(side_effect=states)
+        browser = SimpleNamespace(get_tabs=lambda: [tab])
+        with patch.object(institution_collect, "sleep"), \
+                patch.object(institution_collect, "monotonic", side_effect=range(100)):
+            result = institution_collect._wait_for_publisher_access(
+                browser, "https://doi.org/10.1234/test", "10.1234/test", set(),
+                initial=tab, navigate=False,
+            )
+        self.assertIs(result, tab)
+        return [c.click.call_count for c in controls]
+
+    def test_cookie_rechecks_confirmation_and_stops_after_closing(self):
+        self.assertEqual(self.cookie_flow(["cookie_settings", "cookie_confirm", "cookie_confirm", "download"]),
+                         [1, 1, 1, 0])
+
+    def test_cookie_stuck_has_bounded_retries(self):
+        with self.assertRaisesRegex(RuntimeError, "Cookie 弹窗"):
+            self.cookie_flow(["cookie_confirm"] * 4)
+
     def wait(self, tab, stopped, *, school=FUDAN, try_submit=None):
         class FakeLogin:
             def __init__(self, school):
@@ -101,6 +130,27 @@ class LoginFocusTests(unittest.TestCase):
         focus = self.wait(self.tab("https://id.fudan.edu.cn/ac"), stopped, try_submit=submitted)
 
         focus.assert_not_called()
+
+    def test_szu_rechecks_password_form_after_manual_step(self):
+        stopped = Event()
+        tab = self.tab("https://authserver.szu.edu.cn/authserver/login?service=library")
+        tab.run_js = Mock(side_effect=[True, False])
+        browser = SimpleNamespace(get_tabs=lambda: [tab])
+
+        def submit(current):
+            stopped.set()
+            return "submitted"
+
+        with patch.object(PasswordLogin, "try_submit", side_effect=submit) as login, \
+                patch.object(institution_collect, "sleep"), patch.object(institution_collect, "focus_tab") as focus:
+            with self.assertRaises(CancelledError):
+                institution_collect._wait_for_publisher_access(
+                    browser, "https://doi.org/10.1234/test", "10.1234/test", set(),
+                    initial=tab, stopped=stopped, webvpn_url="https://webvpn.fudan.edu.cn/",
+                    reuse_webvpn=True, school=SZU,
+                )
+        focus.assert_called_once()
+        login.assert_called_once_with(tab)
 
     def test_szu_wecom_verification_keeps_manual_focus(self):
         stopped = Event()

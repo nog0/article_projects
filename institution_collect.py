@@ -33,22 +33,38 @@ SPRINGER_NATURE_ACCESS_HOSTS = SPRINGER_NATURE_HOSTS | {
 }
 ATYPON_HOSTS = ASCO_HOSTS | AUA_HOSTS | SCIENCE_HOSTS
 OVID_LOGIN_HOSTS = {"login.wolterskluwer.com", "wayfinder.openathens.net"}
-WEBVPN_DOI_PREFIXES = {**dict.fromkeys(AJR_HOSTS, "10.2214/"), RSNA_HOST: "10.1148/",
+WEBVPN_DOI_PREFIXES = {**dict.fromkeys(AJR_HOSTS, "10.2214/"),
                        **dict.fromkeys(JACC_HOSTS, "10.1016/")}
 PUBLISHER_HOSTS = (ATYPON_HOSTS | ASH_HOSTS | CELL_HOSTS | SCIENCE_DIRECT_HOSTS | ELSEVIER_LOGIN_HOSTS | LANCET_HOSTS |
                    ELSEVIER_SUBSCRIPTION_JOURNAL_HOSTS | SPRINGER_NATURE_HOSTS | TANDF_HOSTS | {OUP_HOST})
 FUDAN_WEBVPN_HOST = urlsplit(FUDAN_WEBVPN_ORIGIN).hostname
 SZU_VERIFICATION_PROMPT = "完成深圳大学企业微信扫码或验证码认证，验证通过后自动继续"
 _SZU_VERIFICATION = r"""
-const visible = element => element.getClientRects().length && getComputedStyle(element).visibility === 'visible';
+const visible = element => element && element.getClientRects().length &&
+    getComputedStyle(element).visibility === 'visible' && !element.closest('[inert], [aria-hidden="true"]');
 if (location.pathname === '/authserver/reAuthCheck/reAuthLoginView.do') return true;
 const challenge = [...document.querySelectorAll(
-    'input#dynamicCode, input[autocomplete="one-time-code"], input[id*="captcha" i], input[placeholder*="验证码"], ' +
+    'input#dynamicCode, input[autocomplete="one-time-code"], input[id*="captcha" i], ' +
+    'input[name*="captcha" i], input[placeholder*="验证码"]'
+)].some(visible);
+if (challenge) return true;
+// SZU offers optional WeCom sign-in next to the standard username/password form.
+if (location.origin === 'https://authserver.szu.edu.cn' &&
+    location.pathname.replace(/\/$/, '') === '/authserver/login') {
+    const form = document.querySelector('form#pwdFromId');
+    if (visible(form?.querySelector('input#username')) &&
+        visible(form?.querySelector('input#password[type="password"]'))) return false;
+}
+const qr = [...document.querySelectorAll(
     'iframe[src*="weixin.qq.com"], iframe[src*="wechat.com"], [id*="qrcode" i] canvas, [id*="qrcode" i] img'
 )].some(visible);
-return challenge || /企业微信.{0,15}(?:确认|扫码|验证|动态码)|(?:请输入|获取).{0,8}验证码|二次认证|WeCom verification|dynamic code|verification code/i
+return qr || /企业微信.{0,15}(?:确认|扫码|验证|动态码)|(?:请输入|获取).{0,8}验证码|二次认证|WeCom verification|dynamic code|verification code/i
     .test(document.body?.innerText || '');
 """
+
+COOKIE_ACTIONS = {"cookie_settings", "cookie_confirm", "springer_cookies"}
+COOKIE_RETRY_INTERVAL = 1.5
+COOKIE_MAX_CLICKS = 3
 
 ACTION_LABELS = {
     "ovid_institution": "Access through Ovid",
@@ -708,6 +724,7 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
     initial.set.load_mode.none()
     portal_check_at = None
     if webvpn_url:
+        domain_limits.note_action("复用复旦 WebVPN 门户" if reuse_webvpn else "打开复旦 WebVPN 门户", initial)
         if not reuse_webvpn:
             initial.get(f"{FUDAN_WEBVPN_ORIGIN}/", retry=1)
             portal_check_at = monotonic() + 15
@@ -726,6 +743,7 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
     organization_selected = False
     returned_to_article = False
     performed = set()
+    cookie_clicks = {}
     atypon_auth_tab = None
     elsevier_journal_auth_tab = None
     last_host = None
@@ -744,6 +762,7 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
         if focus:
             focus_tab(browser, tab)
         limit = f"，最多等待 {VERIFICATION_TIMEOUT} 秒" if manual_deadline is not None else ""
+        domain_limits.note_action("等待" + step, tab)
         print(f"{doi} 请在 Chrome 中{step}{limit}。", flush=True)
 
     while True:
@@ -766,6 +785,7 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                         blank = tab.run_js("return location.href === 'about:blank';", timeout=4)
                         portal_check_at = None
                         if blank:
+                            domain_limits.note_action("重试打开复旦 WebVPN 门户", tab)
                             print(f"{doi} 复旦 WebVPN 仍为空白页，重试打开门户。", flush=True)
                             tab.get(f"{FUDAN_WEBVPN_ORIGIN}/", retry=0)
                             deadline = monotonic() + PAGE_TIMEOUT
@@ -774,6 +794,9 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                         portal_check_at = None
                 if host:
                     last_host = host
+                    if task := domain_limits.CURRENT.get():
+                        task.current_domain = host
+                        task.current_tab = tab
                 szu_auth = school == SZU and host and (host.endswith(".szu.edu.cn") or host in SZU_MANUAL_HOSTS)
                 if authentication_started and (host in {school.login_host, school.idp_host} or szu_auth):
                     if atypon:
@@ -783,11 +806,13 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                     if wiley_sso_started:
                         wiley_login_seen = True
                     step = None
-                    if school == SZU and (waiting_for == SZU_VERIFICATION_PROMPT or host in SZU_MANUAL_HOSTS
+                    if school == SZU and (host in SZU_MANUAL_HOSTS
                                           or tab.run_js(_SZU_VERIFICATION, timeout=4)):
                         step = SZU_VERIFICATION_PROMPT
-                    elif host == school.login_host and password_login.try_submit(tab) == "manual":
-                        step = manual_login
+                    elif host == school.login_host:
+                        domain_limits.note_action(f"等待{school.chinese}统一认证响应", tab)
+                        if password_login.try_submit(tab) == "manual":
+                            step = manual_login
                     if step is not None:
                         wait_for_manually(tab, step)
                         manual_seen = True
@@ -850,6 +875,7 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                     if state.get("credentialError"):
                         raise RuntimeError(f"{doi} Elsevier 机构凭据验证失败（ID-666），无法确认订阅权限。")
                     if action == "atypon_return_article" and not returned_to_article:
+                        domain_limits.note_action("机构认证返回首页，重开原论文", tab)
                         print(f"{doi} 机构认证返回首页，重新打开原论文。", flush=True)
                         tab.get(article_url or resolver, retry=0)
                         returned_to_article = True
@@ -859,6 +885,7 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                         if cited != doi.lower():
                             if not authentication_started or returned_to_article or not article_url:
                                 raise ArticleMismatchError(f"{doi} 跳转到另一篇文章（DOI {cited}）。")
+                            domain_limits.note_action("认证后文章不匹配，重开原论文", tab)
                             print(f"{doi} 认证后回到了另一篇文章，重新打开原论文。", flush=True)
                             tab.get(article_url, retry=0)
                             returned_to_article = True
@@ -880,9 +907,30 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                     if state.get("forbidden") and action not in {"wiley_institution", "wiley_access", "wiley_pdf"}:
                         raise PermissionError(f"{doi} 的机构访问页面返回 HTTP 403。")
                     key = (page.tab_id, state["startedAt"], action)
+                    # Reinspect the live DOM each pass. A click can succeed while the
+                    # overlay stays open. Settings and confirmation are separate steps.
+                    if action in COOKIE_ACTIONS:
+                        attempts, retry_at = cookie_clicks.get(key, (0, 0))
+                        if monotonic() < retry_at:
+                            continue
+                        label = ACTION_LABELS[action]
+                        if attempts >= COOKIE_MAX_CLICKS:
+                            raise RuntimeError(f"{doi} 在 {host} 操作“{label}”{attempts} 次后 Cookie 弹窗仍未关闭或切换。")
+                        if not control:
+                            continue
+                        domain_limits.note_action(label, tab)
+                        clicked = control.click(timeout=2)
+                        cookie_clicks[key] = (attempts + 1, monotonic() + COOKIE_RETRY_INTERVAL)
+                        if attempts == 0:
+                            deadline = monotonic() + PAGE_TIMEOUT
+                        result_label = "已点击" if clicked else "点击未确认"
+                        print(f"{doi} {result_label} {label}（第 {attempts + 1} 次），检查弹窗状态。", flush=True)
+                        break
                     if ((not control and action not in {"wiley_institution", "webvpn_open_article"}) or key in performed
                             or (action == "publisher_access" and authentication_started)):
                         continue
+                    label = ACTION_LABELS[action].format(english=school.english, chinese=school.chinese)
+                    domain_limits.note_action(label, tab)
                     if action in {"ash_institution", "nature_institution", "springer_link_institution",
                                   "springer_select_direct"}:
                         control.run_js("if (this.target === '_blank') this.target = '_self';", timeout=5)
@@ -963,7 +1011,6 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                         organization_selected = True
                     if action == "atypon_select":
                         atypon_auth_tab = tab.tab_id
-                    label = ACTION_LABELS[action].format(english=school.english, chinese=school.chinese)
                     print(f"{doi} 已操作 {label}。", flush=True)
                     break
                 if manual_seen:
@@ -986,11 +1033,13 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
             raise VerificationTimeoutError(f"{doi} 等待{waiting_for}超过 {VERIFICATION_TIMEOUT} 秒。")
         if waiting_for is None and now >= deadline:
             if reuse_webvpn and initial.tab_id in browser.tab_ids:
+                domain_limits.note_action("重新加载复旦 WebVPN 门户", initial)
                 print(f"{doi} 复旦 WebVPN 门户未打开原文，重新加载门户后再试一次。", flush=True)
                 initial.get(f"{FUDAN_WEBVPN_ORIGIN}/", retry=1)
                 reuse_webvpn = False
                 deadline = now + PAGE_TIMEOUT
             elif authentication_started and article_url and not returned_to_article:
+                domain_limits.note_action("重新打开原论文，确认机构访问是否已生效", initial)
                 print(f"{doi} 重新打开原论文，确认机构访问是否已生效。", flush=True)
                 initial.get(article_url, retry=0)
                 returned_to_article = True
@@ -1026,6 +1075,11 @@ def collect_article(browser, doi, resolver, destination, *, record_sources=None,
             raise
         except (FileNotFoundError, PermissionError, PdfReturnedToArticleError, TimeoutError) as error:
             host = _https_host(tab.url)
+            if host == RSNA_HOST:
+                # RSNA has no institutional subscription. Preserve direct-download errors.
+                if isinstance(error, PaidAccessError):
+                    print(f"{doi} RSNA 需要订阅，跳过。", flush=True)
+                raise
             atypon = host in ATYPON_HOSTS
             if host in (AUA_HOSTS | SCIENCE_HOSTS) and not isinstance(error, (PaidAccessError, PdfReturnedToArticleError)):
                 raise
@@ -1050,6 +1104,7 @@ def collect_article(browser, doi, resolver, destination, *, record_sources=None,
                 raise PaidAccessError(f"{doi} 在 {host} 仅配置了复旦 WebVPN，{school.chinese}暂不支持该入口。") from error
             if not webvpn_url and host not in PUBLISHER_HOSTS and host not in OVID_HOSTS and not _is_wiley_host(host):
                 raise
+            domain_limits.note_action("转入出版商机构访问流程", tab)
             print(f"{doi} 转入出版商机构访问流程。", flush=True)
             reuse_webvpn = False
             if webvpn_url:

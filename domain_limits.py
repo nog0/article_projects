@@ -99,7 +99,7 @@ class Policy:
         if self.order not in ("ready_first", "strict"):
             raise ValueError("调度顺序无效")
         self.global_rule = cfg.get("global", {})
-        self.default = {"min_gap_seconds": 180, "windows": [{"seconds": 3600, "max": 20}]}
+        self.default = {"min_gap_seconds": 180}
         validate_rule(cfg.get("default", {}))
         self.default.update(cfg.get("default", {}))
         validate_rule(self.global_rule)
@@ -133,9 +133,10 @@ class Policy:
         if account and institution and self.accounts[account]["institution"] != institution:
             raise ValueError("指定账号与机构不一致")
         self.sites, self.aliases = {}, {}
+        self.journal_orders = {}
         for name, rule in cfg.get("sites", {}).items():
             site = host_name(name)
-            validate_rule(rule, "aliases group account_order per_account")
+            validate_rule(rule, "aliases group account_order per_account journals")
             if "group" in rule and (not isinstance(rule["group"], str) or rule["group"] not in self.groups):
                 raise ValueError("未知配额组")
             aliases = rule.get("aliases", [])
@@ -146,12 +147,23 @@ class Policy:
                 if host in self.aliases:
                     raise ValueError(f"重复域名 {host}")
                 self.aliases[host] = site
-            if "account_order" in rule or "per_account" in rule:
-                order = rule.get("account_order")
-                if (not isinstance(order, list) or not order or
+            overrides = rule.get("journals", {})
+            if not isinstance(overrides, dict):
+                raise ValueError(f"{site} 的 journals 须为对象")
+            orders = {}
+            for key, entry in overrides.items():
+                if not re.fullmatch("[A-Za-z0-9]{1,32}", key) or key.upper() in orders:
+                    raise ValueError(f"{site} 的期刊 NLM ID 无效或重复")
+                check(entry, "account_order")
+                if "account_order" in entry:
+                    orders[key.upper()] = entry["account_order"]
+            self.journal_orders[site] = orders
+            for order in [rule.get("account_order", []), *orders.values()]:
+                if (not isinstance(order, list) or
                         any(not isinstance(a, str) or a not in self.accounts for a in order)
                         or len(set(order)) != len(order)):
-                    raise ValueError("账号顺序无效")
+                    raise ValueError(f"{site} 账号顺序无效")
+            if rule.get("account_order") or any(orders.values()) or "per_account" in rule:
                 quota = rule.get("per_account", {})
                 check(quota, "count windows")
                 if quota.get("count") != "successful_pdf" or not quota.get("windows"):
@@ -163,6 +175,7 @@ class Policy:
             if not re.fullmatch("[A-Za-z0-9]{1,32}", key) or key.upper() in self.journals:
                 raise ValueError("期刊 NLM ID 无效或重复")
             self.journals[key.upper()] = self.host(host_name(target))
+        self.journal_hosts = set(self.journals.values())
 
     def host(self, host):
         host = (host or "").lower().removesuffix(".")
@@ -177,8 +190,21 @@ class Policy:
             result["group:" + group] = self.groups[group]
         return result
 
-    def roster(self, site):
-        return [a for a in self.sites.get(site, {}).get("account_order", [])
+    def needs_landing(self, site):
+        # Mixed-access sites cannot safely use a forecast to reserve a login.
+        return bool(self.journal_orders.get(site)) or self.sites.get(site, {}).get("account_order") == []
+
+    def account_order(self, site, journal=""):
+        """None preserves legacy single-school access. An explicit [] allows public PDFs only."""
+        site = self.host(site)
+        default = self.sites.get(site, {}).get("account_order")
+        return self.journal_orders.get(site, {}).get(journal.strip().upper(), default)
+
+    def roster(self, site, journal=""):
+        return self.filter_accounts(self.account_order(site, journal))
+
+    def filter_accounts(self, order):
+        return [a for a in (order or [])
                 if (not self.account or self.account == a)
                 and (not self.institution or self.institution == self.accounts[a]["institution"])]
 
@@ -375,14 +401,20 @@ class Ledger:
         if scope.startswith("site:") and db.execute(
                 "SELECT 1 FROM slots WHERE scope=? AND token!=?", ("verify:"+scope[5:], token)).fetchone():
             return Wait(float("inf"), "人工验证")
-        horizon = max([rule.get("min_gap_seconds", 0), *(w["seconds"] for w in rule.get("windows", []))])
-        if not horizon:
+        gap = rule.get("min_gap_seconds", 0)
+        if not rule.get("windows"):
+            if gap:
+                latest = db.execute("SELECT max(ts) FROM attempts WHERE scope=? AND token!=?",
+                                    (scope, token)).fetchone()[0]
+                if latest is not None and latest + gap > result.until:
+                    return Wait(latest + gap, "最小间隔")
             return result
+        horizon = max(gap, *(w["seconds"] for w in rule["windows"]))
         times = [r[0] for r in db.execute(
             "SELECT ts FROM attempts WHERE scope=? AND ts>? AND token!=? ORDER BY ts DESC",
             (scope, now-horizon, token))]
-        if times and times[0]+rule.get("min_gap_seconds", 0) > result.until:
-            result = Wait(times[0]+rule["min_gap_seconds"], "最小间隔")
+        if times and times[0]+gap > result.until:
+            result = Wait(times[0]+gap, "最小间隔")
         for window in rule.get("windows", []):
             _, ready = usage(times, window, now)
             if ready > now:
@@ -399,18 +431,24 @@ class Ledger:
             used, ready = usage(times, window, now)
             yield window, used, held, ready
 
-    def choose(self, db, site, item, now, token="", *, pinned=None):
-        rule = self.policy.sites.get(site, {})
-        if not rule.get("account_order"):
+    def choose(self, db, site, item, now, token="", *, order, pinned=None):
+        from doi_collect import RSNA_HOST
+        if site == RSNA_HOST:
+            return "", Wait(now, "")
+        if order == []:
+            return "", Wait(now, "")
+        if order is None:
             if self.policy.account:
                 return "", Wait(float("inf"), "指定账号未获该站授权")
             return "", Wait(now, "")
-        names = self.policy.roster(site)
-        last = db.execute("SELECT account,reset FROM cursors WHERE site=?", (site,)).fetchone()
+        names = self.policy.filter_accounts(order)
         if pinned is not None:
             names = [n for n in names if self.policy.accounts[n]["id"] == pinned]
-        elif last and last[1] > now:
-            names = sorted(names, key=lambda name: self.policy.accounts[name]["id"] != last[0])
+        # A cursor from a different journal must not reorder this journal's choices.
+        elif not self.policy.journal_orders.get(site):
+            last = db.execute("SELECT account,reset FROM cursors WHERE site=?", (site,)).fetchone()
+            if last and last[1] > now:
+                names = sorted(names, key=lambda name: self.policy.accounts[name]["id"] != last[0])
         earliest = Wait(float("inf"), "无匹配的授权账号")
         for name in names:
             info = self.policy.accounts[name]
@@ -431,9 +469,11 @@ class Ledger:
             db.execute("DELETE FROM cursors WHERE site=?", (site,))
         return "", earliest
 
-    def predict(self, db, journal, now):
+    def predict(self, db, journal, now, hint=""):
         if journal in self.policy.journals:
             return self.policy.journals[journal]
+        if hint:
+            return self.policy.host(hint)
         sites = db.execute("SELECT site FROM journal_routes WHERE journal=? AND ts>?",
                            (journal, now-30*86400)).fetchall()
         candidates = {self.policy.host(site) for site, in sites}
@@ -446,7 +486,8 @@ class Ledger:
         token = uuid.uuid4().hex
         with self.transaction() as (db, now):
             self._reap(db, now)
-            site = self.policy.host(hint) if hint else self.predict(db, journal, now)
+            journal = journal.strip().upper()
+            site = self.predict(db, journal, now, hint)
             if db.execute("SELECT 1 FROM leases WHERE item=?", (item,)).fetchone():
                 return Wait(float("inf"), "同篇正在处理")
             scopes = {"global": self.policy.global_rule, **self.policy.scopes(site)}
@@ -454,15 +495,17 @@ class Ledger:
             if wait.skip:
                 return wait
             uid = ""
-            if authenticated and site != UNKNOWN:
-                uid, account_wait = self.choose(db, site, item, now)
+            # The forecast can reserve a site default only when there are no journal exceptions.
+            order = self.policy.sites.get(site, {}).get("account_order")
+            if authenticated and site != UNKNOWN and not self.policy.needs_landing(site):
+                uid, account_wait = self.choose(db, site, item, now, order=order)
                 wait = max((wait, account_wait), key=Wait.priority)
             if wait.until > now:
                 return wait
             db.execute("INSERT INTO leases VALUES(?,?,?,?,?,?,?,NULL,NULL)",
                        (token, item, self.owner, now+90, site, uid, None))
             self.reserve(db, token, scopes)
-            return Attempt(self, token, item, journal, site, uid, authenticated)
+            return Attempt(self, token, item, journal, site, uid, authenticated, order)
 
     @staticmethod
     def reserve(db, token, scopes):
@@ -502,14 +545,20 @@ class Ledger:
                               failed=sum(r["status"] == "failed" for r in entries),
                               pending=sum(r["status"] == "deferred" for r in entries))
                 for scope, rule in scopes.items():
+                    if not rule.get("windows"):
+                        continue
                     times = [r[0] for r in db.execute(
                         "SELECT ts FROM attempts WHERE scope=? ORDER BY ts DESC", (scope,))]
-                    for window in rule.get("windows") or [None]:
-                        used = usage(times, window, now)[0] if window else len(times)
-                        summaries.append(dict(**common, scope=scope, alias="", seconds=window["seconds"] if window else "",
-                                              used=used, reserved="", limit=window["max"] if window else "",
+                    for window in rule["windows"]:
+                        used = usage(times, window, now)[0]
+                        summaries.append(dict(**common, scope=scope, alias="", seconds=window["seconds"],
+                                              used=used, reserved="", limit=window["max"],
                                               remaining="", next_at=utc(wait.until), reason=wait.reason))
-                for alias in self.policy.sites.get(site, {}).get("account_order", []):
+                orders = self.policy.journal_orders.get(site, {})
+                accounts = list(self.policy.sites.get(site, {}).get("account_order", []))
+                for order in orders.values():
+                    accounts.extend(order)
+                for alias in dict.fromkeys(accounts):
                     uid = self.policy.accounts[alias]["id"]
                     for w, used, held, ready in self.volumes(db, site, uid, now):
                         key = self.policy.ids[uid]
@@ -525,7 +574,8 @@ class Ledger:
                                               next_at=utc(max(shared.until, ready)), reason=reason))
         for name, records, fields in (
                 ("domain_report.csv", summaries, "site started successful failed pending scope alias seconds used reserved limit remaining next_at reason"),
-                ("article_report.csv", rows, "serial predicted actual unexpected attempts status institution next_at reason")):
+                ("article_report.csv", rows, "serial predicted actual unexpected attempts status institution next_at reason "
+                 "error_message current_domain last_action")):
             with (directory / name).open("w", newline="", encoding="utf-8-sig") as file:
                 writer = csv.DictWriter(file, fieldnames=fields.split())
                 writer.writeheader()
@@ -543,12 +593,18 @@ def utc(ts):
 
 class Attempt:
     """State of one browser dispatch, including redirects and institutional access."""
-    def __init__(self, ledger, token, item, journal, site, uid, authenticated):
+    def __init__(self, ledger, token, item, journal, site, uid, authenticated, order):
         self.ledger, self.token, self.item, self.journal = ledger, token, item, journal
         self.policy = ledger.policy
         self.predicted = self.site = site
+        self.account_order = order
+        self.current_domain = ""
+        self.last_action = "检查本地归档"
+        self.current_tab = None
         self.uid = uid
         self.authenticated = authenticated
+        self.session_uid = ""
+        self.switch_account = False
         self.touched = []
         self.learned = set()
         self.file = None
@@ -609,25 +665,23 @@ class Attempt:
                     self.ledger.record(db, self.token, scopes, now)
                 if wait.until > now:
                     self.waiting = wait
+            if site != self.site or (not self.touched and self.policy.needs_landing(site)):
+                # Reuse this decision through authentication and settlement until the site changes.
+                self.account_order = self.policy.account_order(site, self.journal)
                 if not self.bound:
                     self.uid = ""
                 db.execute("UPDATE leases SET site=?,account=? WHERE token=?", (site, self.uid, self.token))
-                if (self.authenticated or self.bound) and not wait.skip:
-                    uid, wait = self.ledger.choose(db, site, self.item, now, self.token,
+                if (self.authenticated or self.bound) and not (self.waiting and self.waiting.skip):
+                    uid, wait = self.ledger.choose(db, site, self.item, now, self.token, order=self.account_order,
                                                    pinned=self.uid if self.bound else None)
                     if wait.until > now:
                         self.waiting = max((self.waiting or wait, wait), key=Wait.priority)
-                    elif self.bound and uid != self.uid:
+                    elif self.bound and uid != self.uid and not self.public_only():
                         self.waiting = Wait(float("inf"), "需核对跨站机构授权")
                     else:
                         self.uid = uid
                         db.execute("UPDATE leases SET account=? WHERE token=?", (uid, self.token))
-            if site != self.site and site in self.touched:
-                db.execute("UPDATE leases SET site=? WHERE token=?", (site, self.token))
-                if self.bound and self.uid:
-                    _, wait = self.ledger.choose(db, site, self.item, now, self.token, pinned=self.uid)
-                    if wait.until > now:
-                        self.waiting = wait
+
             self.site = site
             if site not in self.touched:
                 self.touched.append(site)
@@ -654,6 +708,12 @@ class Attempt:
             db.execute("UPDATE attempts_log SET actual=? WHERE token=?", (",".join(self.touched), self.token))
         if self.waiting:
             raise Deferred
+        if self.authenticated and self.session_uid and not self.bound and site != UNKNOWN and not self.public_only():
+            if self.session_uid != self.uid:
+                self.switch_account = True
+                self.waiting = Wait(now, "切换期刊账号")
+                raise Deferred
+            self.login(INSTITUTIONS[self.school])
 
     @staticmethod
     def pause(db, scope, reason, until):
@@ -661,15 +721,26 @@ class Attempt:
                    reason=excluded.reason,until=excluded.until WHERE pauses.until<=excluded.until""",
                    (scope, reason, until))
 
+    def public_only(self):
+        return self.account_order == []
+
     def login(self, fallback):
+        if self.public_only():
+            from browser_pdf import PaidAccessError
+            raise PaidAccessError(f"{self.site} 期刊 {self.journal or '未知'} 未配置机构账号，仅采集公开 PDF。")
         from fudan_login import account_school
         with self.ledger.transaction() as (db, now):
             self.check(db, now)
             if self.site == UNKNOWN:
                 self.waiting = Wait(float("inf"), "机构入口未确认")
             else:
-                uid, wait = self.ledger.choose(db, self.site, self.item, now, self.token,
-                                                pinned=self.uid or None)
+                uid, wait = self.ledger.choose(db, self.site, self.item, now, self.token, order=self.account_order,
+                                                pinned=self.session_uid or self.uid or None)
+                if self.session_uid and not self.bound and self.policy.journal_orders.get(self.site) and wait.reason == "无匹配的授权账号":
+                    self.switch_account = True
+                    wait = Wait(now, "切换期刊账号")
+                if self.session_uid and uid != self.session_uid and wait.until <= now and not self.switch_account:
+                    wait = Wait(float("inf"), "需核对跨站机构授权")
                 if not self.uid:
                     self.uid = uid
                 school = self.policy.ids.get(self.uid, fallback.key)
@@ -682,7 +753,7 @@ class Attempt:
                     if pause:
                         waits.append(Wait(*pause))
                 self.waiting = max(waits, key=Wait.priority)
-                if self.waiting.until <= now:
+                if self.waiting.until <= now and not self.switch_account:
                     self.waiting = None
                     self.ledger.reserve(db, self.token, [scope])
                     if not self.bound:
@@ -702,6 +773,7 @@ class Attempt:
             self.pause(db, scope, reason, now+(seconds or self.policy.cooldown))
 
     def watch(self, tab):
+        self.current_tab = tab
         # Only navigation responses are relevant. No URLs, cookies or headers are logged.
         driver = getattr(tab, "driver", None)
         event = "Network.responseReceived"
@@ -732,7 +804,7 @@ class Attempt:
         self.listeners.clear()
         with self.ledger.transaction() as (db, now):
             self.check(db, now)
-            if (self.verified_download or outcome == "downloaded") and self.bound:
+            if (self.verified_download or outcome == "downloaded") and self.bound and not self.public_only():
                 self.ledger._settle(db, self.site, self.bound_uid, self.item, now)
             if outcome == "failed" and self.site != UNKNOWN and not self.verified_download:
                 recent = db.execute("""SELECT outcome FROM attempts_log WHERE actual=? AND outcome!='active'
@@ -750,7 +822,7 @@ def publisher(host, policy):
     host = (host or "").lower().removesuffix(".")
     if not host or host in IGNORED:
         return ""
-    if host in policy.aliases:
+    if host in policy.aliases or host in policy.journal_hosts:
         return policy.host(host)
     from institution_collect import (PUBLISHER_HOSTS, WEBVPN_DOI_PREFIXES, OVID_HOSTS,
                                      JAMA_HOSTS, _is_wiley_host)
@@ -766,11 +838,25 @@ def watch(tab):
         task.watch(tab)
 
 
+def note_action(action, tab=None):
+    if task := CURRENT.get():
+        task.last_action = action
+        if tab is not None:
+            task.current_tab = tab
+
+
 def page_event(page):
     task = CURRENT.get()
     if not task or not isinstance(page, dict):
         return
     host = page.get("quotaHost")
+    if host:
+        task.current_domain = host
+    if page.get("unsupportedBrowser"):
+        reason = "浏览器不支持站点安全验证，请人工核对浏览器或 WebVPN 兼容性"
+        task.waiting = Wait(float("inf"), reason, skip=True)
+        print(f"{task.site} {reason}，本轮跳过该篇。", flush=True)
+        raise Deferred
     if not host:
         return
     site = publisher(host, task.policy)
@@ -782,6 +868,11 @@ def page_event(page):
         retry = task.responses.pop(host, None)
     confirmed = bool(page.get("onArticle") or page.get("paidAccess") or page.get("articleReady")
                      or page.get("quotaArticle") or page.get("inlinePdf"))
+    if not site and confirmed and not challenge and not page.get("articleMismatch") and host not in IGNORED:
+        try:
+            site = task.policy.host(host_name(host))
+        except ValueError:
+            pass
     if task.bound and status == 429 and host in {
             INSTITUTIONS[task.school].login_host, INSTITUTIONS[task.school].idp_host}:
         task.signal("机构限流", school=task.school, seconds=max(task.policy.cooldown,
@@ -820,6 +911,6 @@ def completed_pdf(download_url, page_url):
     except Deferred:
         # A direct attachment can finish before Chrome exposes the redirect.
         # Settle the file already received and stop issuing further requests.
-        if task.bound and task.policy.sites.get(final, {}).get("account_order"):
+        if task.bound and task.account_order:
             task.signal("意外附件来源，需核对授权")
     task.finish("downloaded")

@@ -42,6 +42,23 @@ class ArticleTabTests(unittest.TestCase):
         self.assertIs(collect.call_args.kwargs["tab"], work)
         close.assert_called_once_with(extra)
 
+    def test_rsna_only_tries_public_pdf(self):
+        doi = "10.1148/radiol.233374"
+        tab = Mock(tab_id="work", url=f"https://pubs.rsna.org/doi/{doi}")
+        task = Mock()
+        current = institution_collect.domain_limits.CURRENT
+        self.addCleanup(current.reset, current.set(task))
+        with patch.object(institution_collect, "open_new_tab", side_effect=AssertionError("unexpected tab")), \
+                patch.object(institution_collect, "collect_pdf", side_effect=[self.pdf, PaidAccessError("paid")]) as pdf, \
+                patch.object(institution_collect, "_wait_for_publisher_access") as login:
+            args = (self.browser(tab), doi, "https://doi.org/" + doi, self.pdf)
+            self.assertEqual(institution_collect.collect_article(*args), self.pdf)
+            with self.assertRaises(PaidAccessError):
+                institution_collect.collect_article(*args)
+            self.assertEqual(pdf.call_count, 2)
+            task.login.assert_not_called()
+            login.assert_not_called()
+
     def test_institution_flow_sees_the_reused_work_tab(self):
         work = Mock(tab_id="work", url="https://www.sciencedirect.com/science/article/pii/example")
         browser = self.browser(work)

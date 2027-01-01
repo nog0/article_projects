@@ -72,7 +72,11 @@ const challenge = elsevierPdfVerification ||
     (responseStatus >= 400 && Boolean(window._cf_chl_opt)) || Boolean(document.querySelector(
         '#challenge-form, #cf-challenge-running, iframe[src*="challenges.cloudflare.com"]'
     ));
+const unsupportedBrowser = (challenge || location.hostname === 'webvpn.fudan.edu.cn') &&
+    /浏览器不支持|browser (?:is )?(?:not supported|unsupported)/i.test(document.body?.innerText || '') &&
+    /Cloudflare|所需的安全验证/i.test(document.body?.innerText || '');
 const page = {
+    unsupportedBrowser,
     challenge,
     quotaHost: location.hostname,
     quotaStatus: responseStatus,
@@ -84,7 +88,7 @@ const page = {
     pdfUrl: null,
     articleReady: false,
 };
-if (challenge || page.inlinePdf) return page;
+if (unsupportedBrowser || challenge || page.inlinePdf) return page;
 """
 
 ONE_TRUST_COOKIE_JS = """
@@ -102,8 +106,9 @@ function oneTrustCookie() {
     const normalize = value => (value || '').trim().replace(/\\s+/g, ' ');
     const control = preferencesOpen
         ? [...preferences.querySelectorAll('button, input[type="button"], input[type="submit"]')].find(button => enabled(button) &&
-            [button.innerText, button.getAttribute('aria-label'), button.title, button.value]
-                .some(value => /^(?:confirm my choices|save settings)$/i.test(normalize(value))))
+            (button.matches('.save-preference-btn-handler, #save-preference-btn-handler') ||
+             [button.innerText, button.getAttribute('aria-label'), button.title, button.value]
+                .some(value => /^(?:confirm my choices|save settings|确认我的选择|保存设置|保存我的选择|確認我的選擇|儲存設定)$/i.test(normalize(value)))))
         : banner?.querySelector('#onetrust-pc-btn-handler');
     return {
         step: preferencesOpen ? 'cookie_confirm' : 'cookie_settings',
@@ -144,6 +149,7 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
             previous_document = tab.run_js("return performance.timeOrigin;", timeout=5)
         except (ContextLostError, TimeoutError):
             pass
+        domain_limits.note_action("打开论文页", tab)
         tab.get(article_url, retry=0)
     deadline = monotonic() + PAGE_TIMEOUT
     verification_deadline = None
@@ -193,6 +199,7 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
                     verification_deadline = monotonic() + VERIFICATION_TIMEOUT
                     # The clicker activates the window on each attempt.
                     prompt = "完成 PDF 下载阶段的人机验证" if downloading else "完成人工验证"
+                    domain_limits.note_action("等待" + prompt, tab)
                     print(f"请在 Chrome 中为 {article_id} {prompt}，最多等待 {VERIFICATION_TIMEOUT} 秒。",
                           file=sys.stderr, flush=True)
                 if verification_clicker is None:
@@ -214,6 +221,7 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
                     verification_deadline = None
                     verification_clicker = None
                     if page.get("onArticle"):
+                        domain_limits.note_action("返回文章页，继续处理 PDF", tab)
                         print(f"{article_id} 已回到文章页，继续处理 PDF。", flush=True)
 
                 # A publisher can send a PDF request back to the article, including after verification.
@@ -226,6 +234,7 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
                             and not any(path.is_file() for path in staging.iterdir())):
                         if retried_pdf:
                             raise PdfReturnedToArticleError(f"{article_id} 的 PDF 请求再次返回文章页，未收到文件。")
+                        domain_limits.note_action("重试下载 PDF", tab)
                         print(f"{article_id} 仍显示文章页，尚未收到 PDF，重试下载一次。", flush=True)
                         downloading = inline_save_started = False
                         download_progress.clear()
@@ -242,6 +251,7 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
                         inline_save_started = downloading = True
                         deadline = monotonic() + DOWNLOAD_TIMEOUT
                 elif page.get("cookiePrompt"):
+                    domain_limits.note_action("关闭 Cookie 设置弹窗", tab)
                     # A late consent overlay can intercept a click on this document.
                     pdf_menu_document = None
                     if downloading and pdf_source_document == page["startedAt"] and not downloaded:
@@ -260,12 +270,14 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
                     if control and pdf_menu_attempts < 2 and monotonic() >= next_pdf_menu_click:
                         pdf_menu_attempts += 1
                         action = "尝试打开 PDF 下载菜单" if pdf_menu_attempts == 1 else "PDF 下载菜单仍未展开，重试一次"
+                        domain_limits.note_action(action, tab)
                         print(f"{article_id} {action}。", flush=True)
                         with suppress(ContextLostError, ElementLostError, NoRectError, TimeoutError):
                             if control.click(timeout=2):
                                 deadline = monotonic() + PAGE_TIMEOUT
                         next_pdf_menu_click = monotonic() + PDF_MENU_RETRY_DELAY
                 elif control and (not downloading or (page.get("extendedPdf") and not extended_pdf_selected)):
+                    domain_limits.note_action("点击 PDF 下载按钮", tab)
                     try:
                         control.run_js("if (this.target === '_blank') this.target = '_self';", timeout=5)
                         if control.click(timeout=2):
@@ -276,6 +288,7 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
                     except (ContextLostError, ElementLostError, NoRectError, TimeoutError):
                         pass
                 elif not downloading and page.get("pdfLink"):
+                    domain_limits.note_action("点击 PDF 链接", tab)
                     try:
                         link = tab.run_js(_FIND_PDF_LINK, page["pdfLink"], timeout=5)
                         if link and link.click(timeout=2):
@@ -287,6 +300,7 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
                 elif page["pdfUrl"] and (not downloading or (
                     page.get("pdfFollowup") and page["startedAt"] != pdf_source_document
                 )):
+                    domain_limits.note_action("打开 PDF 下载地址", tab)
                     domain_limits.before_pdf(page["pdfUrl"])
                     tab.get(page["pdfUrl"], retry=0)
                     pdf_source_document = page["startedAt"]

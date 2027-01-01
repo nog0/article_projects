@@ -3,23 +3,11 @@
   "order": "ready_first",
   "max_idle_seconds": 300,
   "default": {
-    "min_gap_seconds": 180,
-    "windows": [
-      {
-        "seconds": 3600,
-        "max": 20
-      }
-    ]
+    "min_gap_seconds": 180
   },
   "groups": {
     "elsevier": {
-      "min_gap_seconds": 120,
-      "windows": [
-        {
-          "seconds": 3600,
-          "max": 24
-        }
-      ]
+      "min_gap_seconds": 120
     }
   },
   "sites": {
@@ -35,29 +23,12 @@
         "www.cell.com"
       ],
       "group": "elsevier",
-      "min_gap_seconds": 360,
-      "windows": [
-        {
-          "seconds": 3600,
-          "max": 10
-        }
-      ]
+      "min_gap_seconds": 360
     },
     "aacrjournals.org": {
-      "min_gap_seconds": 360,
-      "windows": [
-        {
-          "seconds": 3600,
-          "max": 10
-        },
-        {
-          "seconds": 86400,
-          "max": 50
-        }
-      ]
+      "min_gap_seconds": 360
     },
     "example.org": {
-      "windows": [],
       "account_order": [
         "a",
         "b",
@@ -71,6 +42,17 @@
             "max": 100
           }
         ]
+      },
+      "journals": {
+        "0012345": {
+          "account_order": [
+            "c",
+            "a"
+          ]
+        },
+        "0012346": {
+          "account_order": []
+        }
       }
     }
   },

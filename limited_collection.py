@@ -1,5 +1,6 @@
 """Ready-first dispatch and recovery for module 3 collection."""
 import hashlib
+import re
 import sqlite3
 import sys
 import time
@@ -13,7 +14,7 @@ from urllib.parse import urlsplit
 import domain_limits as limits
 from runtime_platform import IS_WINDOWS
 from browser_pdf import ArticleMismatchError, PaidAccessError, VerificationTimeoutError
-from institution_collect import UnsupportedPublisherError
+from institution_collect import RSNA_HOST, UnsupportedPublisherError
 from oa_archive import archive_pdf, has_pdf, is_pdf, lookup, open_catalog
 
 
@@ -60,7 +61,7 @@ class Queue:
             serials.add(serial)
             seen.add(key)
             citation = citations[row["item"]]
-            for field in ("article_url", "publisher_url", "pdf_url", "resolver"):
+            for field in ("article_url", "pdf_url", "resolver"):
                 try:
                     url = urlsplit(resolver if field == "resolver" else citation.get(field, ""))
                     host = limits.publisher(url.hostname, self.policy)
@@ -101,9 +102,9 @@ class Queue:
                 for job in self.pending.copy():
                     row, serial, doi, _, access = job
                     record = self.reports[serial]
-                    journal = row.get("nlm_id", "")
+                    journal = row.get("nlm_id", "").strip().upper()
                     hint = self.hints.get(serial)
-                    site = hint or routes.get(journal, limits.UNKNOWN)
+                    site = self.policy.journals.get(journal) or hint or routes.get(journal, limits.UNKNOWN)
                     if not record["attempts"]:
                         record["predicted"] = site
                     if self.exists(row):
@@ -130,6 +131,8 @@ class Queue:
                     self.pending.remove(job)
                     self.active += 1
                     self.idle_since = None
+                    for field in ("error_message", "current_domain", "last_action"):
+                        record.pop(field, None)
                     record.update(reason="", next_at="", status="active")
                     return job, result
                 if not self.pending:
@@ -174,6 +177,29 @@ class Queue:
                 elif record["attempts"] >= 3 and not task.waiting:
                     record.update(reason="落点反复变化，请人工核对", next_at="")
             self.changed.notify_all()
+
+
+def report_failure(record, task, error):
+    """Preserve the exception chain without writing login redirects or credentials."""
+    messages = []
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        messages.append(f"{type(error).__name__}: {error}")
+        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+    message = " ← ".join(reversed(messages))
+    message = re.sub(r"(?i)https?://(?:[^/\s]*@)?([^/?#\s]+)\S*", r"\1", message)
+    message = re.sub(r"(?i)\b(password|token|cookie|authorization)\s*[:=]\s*[^\r\n]+", r"\1=[已隐藏]", message)
+    host = task.current_domain
+    if task.current_tab is not None:
+        try:
+            host = urlsplit(task.current_tab.url).hostname or host
+        except Exception:
+            # A closed or disconnected tab must not hide the original error.
+            pass
+    record.update(error_message=message, current_domain=host, last_action=task.last_action)
+    print(f"序号 {record['serial']} 采集失败，当前域名 {host or '未知'}，最后操作 {task.last_action}，"
+          f"{message}", file=sys.stderr, flush=True)
 
 
 def collect(policy, jobs, citations, directory, sources, school, workers, port, intervals, counts, paid_items,
@@ -234,33 +260,41 @@ def collect(policy, jobs, citations, directory, sources, school, workers, port, 
                     record = queue.reports[serial]
                     pdf = path(job)
                     status = "cancelled"
+                    failure = None
                     token = limits.CURRENT.set(task)
                     try:
                         if exists(row):
                             status = "existing"
                             continue
-                        # Never navigate with another account's cookies, even on a direct PDF link.
-                        if session_uid and task.uid != session_uid:
+                        # For sites with journal overrides, wait for the actual page before binding.
+                        late_login = policy.needs_landing(task.predicted)
+                        if session_uid and task.authenticated and not late_login and task.uid != session_uid:
                             lease.close()
                         if lease.browser is None:
+                            task.last_action = "启动 Chrome"
                             lease.open()
                             session_uid = ""
                             direct_count = 0
                         if stop.is_set() or exists(row):
                             status = "cancelled" if stop.is_set() else "existing"
                             continue
+                        task.last_action = "检查采集配额"
                         task.start(pdf)
                         first = False
                         record["attempts"] += 1
                         task.school = school.key
-                        # A cached login may deliver a PDF without showing a login form.
-                        article_school = task.login(school) if session_uid else school
+                        # Open articles can reuse Chrome without reserving an institutional download.
+                        task.session_uid = session_uid
+                        article_school = task.login(school) if session_uid and task.authenticated and not late_login else school
                         print(f"序号 {serial} 开始采集，预判站点 {task.predicted}", flush=True)
+                        task.last_action = "打开论文页"
                         pdf, direct = download(lease.browser, doi, resolver, pdf, stopped=stop,
                                                webvpn_session=lease.webvpn_session, school=article_school)
+                        task.last_action = "校验 PDF"
                         if not is_pdf(pdf):
                             raise ValueError("PDF 校验失败")
                         task.finish("downloaded")
+                        task.last_action = "归档 PDF"
                         status = publish(job, pdf)
                         if direct and status == "downloaded":
                             direct_count += 1
@@ -268,10 +302,12 @@ def collect(policy, jobs, citations, directory, sources, school, workers, port, 
                                 lease.close()
                     except limits.Deferred:
                         status = "deferred"
-                    except ArticleMismatchError:
-                        lease.close()
+                    except ArticleMismatchError as error:
+                        failure = error
                         status = "deferred" if record["attempts"] == 1 else "failed"
-                    except VerificationTimeoutError:
+                        record["reason"] = type(error).__name__
+                    except VerificationTimeoutError as error:
+                        failure = error
                         status = "failed"
                         record["reason"] = "人工验证超时"
                         if task.bound and not task.verifying:
@@ -279,9 +315,14 @@ def collect(policy, jobs, citations, directory, sources, school, workers, port, 
                         else:
                             task.signal(record["reason"])
                         queue.stop()
-                    except PaidAccessError:
+                    except PaidAccessError as error:
                         paid_items.add(row["item"])
                         status = "paid"
+                        if task.site == RSNA_HOST:
+                            record["reason"] = "RSNA 需要订阅，跳过"
+                        elif task.public_only():
+                            record["reason"] = str(error)
+                            print(f"序号 {serial} {error}", flush=True)
                     except UnsupportedPublisherError:
                         status = "skipped"
                     except CancelledError:
@@ -289,11 +330,15 @@ def collect(policy, jobs, citations, directory, sources, school, workers, port, 
                     except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
                         status = "failed"
                         record["reason"] = "归档失败" if task.finished else type(error).__name__
-                        print(f"序号 {serial} 采集失败，{record['reason']}", file=sys.stderr, flush=True)
+                        failure = error
                     finally:
+                        if failure is not None and status == "failed":
+                            report_failure(record, task, failure)
                         limits.CURRENT.reset(token)
                         task.finish(status)
-                        if status in {"deferred", "failed"} or (task.bound and not task.bound_uid):
+                        # A task outcome alone says nothing about the health of Chrome.
+                        states = getattr(lease.browser, "states", None)
+                        if task.switch_account or (task.bound and not task.bound_uid) or (states is not None and not states.is_alive):
                             lease.close()
                         if lease.browser is None:
                             session_uid = ""

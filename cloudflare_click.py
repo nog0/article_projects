@@ -386,11 +386,12 @@ def _get_pointer():
                 return _pointer
             except Exception as error:
                 problems.append(f"X11: {type(error).__name__}: {error}")
-        try:
-            _pointer = _PyAutoGUIPointer()
-            return _pointer
-        except Exception as error:
-            problems.append(f"PyAutoGUI: {type(error).__name__}: {error}")
+        else:
+            try:
+                _pointer = _PyAutoGUIPointer()
+                return _pointer
+            except Exception as error:
+                problems.append(f"PyAutoGUI: {type(error).__name__}: {error}")
         _pointer = None
         print("Cloudflare 自动点击不可用（" + "；".join(problems) + "），将等待手动完成验证。",
               file=sys.stderr, flush=True)

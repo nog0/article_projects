@@ -3,23 +3,11 @@
   "order": "ready_first",
   "max_idle_seconds": 300,
   "default": {
-    "min_gap_seconds": 180,
-    "windows": [
-      {
-        "seconds": 3600,
-        "max": 20
-      }
-    ]
+    "min_gap_seconds": 180
   },
   "groups": {
     "elsevier": {
-      "min_gap_seconds": 120,
-      "windows": [
-        {
-          "seconds": 3600,
-          "max": 24
-        }
-      ]
+      "min_gap_seconds": 120
     }
   },
   "accounts": {
@@ -32,20 +20,90 @@
       "institution": "szu"
     }
   },
-  "journals": {},
+  "journals": {
+    "0050222": "onlinelibrary.wiley.com",
+    "9007735": "www.annalsofoncology.org",
+    "101607860": "link.springer.com",
+    "0370635": "www.nature.com",
+    "0374236": "acsjournals.onlinelibrary.wiley.com",
+    "8605731": "link.springer.com",
+    "101588850": "www.cancerbiomed.org",
+    "101130617": "www.cell.com",
+    "101614637": "aacrjournals.org",
+    "7600053": "www.sciencedirect.com",
+    "7502030": "www.sciencedirect.com",
+    "9315242": "www.cjcrcn.org",
+    "9502500": "aacrjournals.org",
+    "101690685": "www.esmoopen.com",
+    "101724904": "www.euoncology.europeanurology.com",
+    "8309333": "ascopubs.org",
+    "101597993": "karger.com",
+    "101124168": "www.nature.com",
+    "101500077": "www.nature.com",
+    "0204634": "pathsocjournals.onlinelibrary.wiley.com",
+    "100957246": "www.thelancet.com",
+    "101764786": "aacrjournals.org",
+    "101568469": "www.nature.com",
+    "0370647": "acsjournals.onlinelibrary.wiley.com",
+    "101139795": "link.springer.com",
+    "101723675": "spj.science.org",
+    "101561693": "aacrjournals.org",
+    "101597971": "onlinelibrary.wiley.com",
+    "101516977": "link.springer.com",
+    "8916049": "www.sciencedirect.com",
+    "100888967": "link.springer.com",
+    "100900946": "link.springer.com",
+    "9005373": "www.ejcancer.com",
+    "101590676": "link.springer.com",
+    "0042124": "onlinelibrary.wiley.com",
+    "7603616": "www.redjournal.org",
+    "101761697": "www.jacc.org",
+    "101652861": "jamanetwork.com",
+    "101705370": "ascopubs.org",
+    "101620585": "jitc.bmj.com",
+    "8308647": "link.springer.com",
+    "101468937": "link.springer.com",
+    "7503089": "academic.oup.com",
+    "101162515": "jnccn.org",
+    "101274235": "www.jto.org",
+    "8704895": "www.nature.com",
+    "101132535": "aacrjournals.org",
+    "101761119": "www.nature.com",
+    "100887420": "academic.oup.com",
+    "101708166": "www.nature.com",
+    "101570526": "www.tandfonline.com",
+    "9214524": "onlinelibrary.wiley.com",
+    "8407192": "www.thegreenjournal.com",
+    "9010218": "www.sciencedirect.com",
+    "9213011": "www.thebreastonline.com",
+    "9607837": "academic.oup.com",
+    "101665956": "www.cell.com",
+    "7708173": "www.ajronline.org",
+    "0372354": "journals.lww.com",
+    "100886721": "bjui-journals.onlinelibrary.wiley.com",
+    "7603509": "ashpublications.org",
+    "0413066": "www.cell.com",
+    "101140988": "link.springer.com",
+    "9114774": "link.springer.com",
+    "7512719": "www.europeanurology.com",
+    "101560960": "www.frontiersin.org",
+    "0010505": "www.giejournal.org",
+    "7704136": "onlinelibrary.wiley.com",
+    "0217410": "jnm.snmjournals.org",
+    "101190741": "link.springer.com",
+    "8806605": "www.modernpathology.org",
+    "0410462": "www.nature.com",
+    "101528555": "www.nature.com",
+    "8711562": "www.nature.com",
+    "0401260": "pubs.rsna.org",
+    "0404511": "www.science.org",
+    "7707904": "www.ovid.com",
+    "0375362": "academic.oup.com",
+    "0376374": "www.auajournals.org"
+  },
   "sites": {
     "aacrjournals.org": {
       "min_gap_seconds": 360,
-      "windows": [
-        {
-          "seconds": 3600,
-          "max": 10
-        },
-        {
-          "seconds": 86400,
-          "max": 50
-        }
-      ],
       "aliases": [
         "www.aacrjournals.org"
       ],
@@ -60,7 +118,8 @@
             "max": 2
           }
         ]
-      }
+      },
+      "journals": {}
     },
     "academic.oup.com": {
       "account_order": [
@@ -75,7 +134,8 @@
             "max": 2
           }
         ]
-      }
+      },
+      "journals": {}
     },
     "ajronline.org": {
       "aliases": [
@@ -100,8 +160,7 @@
       ],
       "group": "elsevier",
       "account_order": [
-        "szu",
-        "fudan"
+        "szu"
       ],
       "per_account": {
         "count": "successful_pdf",
@@ -129,7 +188,8 @@
             "max": 2
           }
         ]
-      }
+      },
+      "journals": {}
     },
     "ashpublications.org": {
       "aliases": [
@@ -173,15 +233,8 @@
       ],
       "group": "elsevier",
       "min_gap_seconds": 360,
-      "windows": [
-        {
-          "seconds": 3600,
-          "max": 10
-        }
-      ],
       "account_order": [
-        "szu",
-        "fudan"
+        "szu"
       ],
       "per_account": {
         "count": "successful_pdf",
@@ -199,8 +252,7 @@
       ],
       "group": "elsevier",
       "account_order": [
-        "szu",
-        "fudan"
+        "szu"
       ],
       "per_account": {
         "count": "successful_pdf",
@@ -218,8 +270,7 @@
       ],
       "group": "elsevier",
       "account_order": [
-        "szu",
-        "fudan"
+        "szu"
       ],
       "per_account": {
         "count": "successful_pdf",
@@ -237,8 +288,7 @@
       ],
       "group": "elsevier",
       "account_order": [
-        "szu",
-        "fudan"
+        "szu"
       ],
       "per_account": {
         "count": "successful_pdf",
@@ -274,8 +324,7 @@
       ],
       "group": "elsevier",
       "account_order": [
-        "szu",
-        "fudan"
+        "szu"
       ],
       "per_account": {
         "count": "successful_pdf",
@@ -408,8 +457,7 @@
       ],
       "group": "elsevier",
       "account_order": [
-        "szu",
-        "fudan"
+        "szu"
       ],
       "per_account": {
         "count": "successful_pdf",
@@ -423,7 +471,6 @@
     },
     "link.springer.com": {
       "account_order": [
-        "fudan",
         "szu"
       ],
       "per_account": {
@@ -434,7 +481,8 @@
             "max": 2
           }
         ]
-      }
+      },
+      "journals": {}
     },
     "modernpathology.org": {
       "aliases": [
@@ -442,8 +490,7 @@
       ],
       "group": "elsevier",
       "account_order": [
-        "szu",
-        "fudan"
+        "szu"
       ],
       "per_account": {
         "count": "successful_pdf",
@@ -460,7 +507,6 @@
         "www.nature.com"
       ],
       "account_order": [
-        "fudan",
         "szu"
       ],
       "per_account": {
@@ -486,7 +532,8 @@
             "max": 2
           }
         ]
-      }
+      },
+      "journals": {}
     },
     "ovid.com": {
       "aliases": [
@@ -522,18 +569,7 @@
       }
     },
     "pubs.rsna.org": {
-      "account_order": [
-        "fudan"
-      ],
-      "per_account": {
-        "count": "successful_pdf",
-        "windows": [
-          {
-            "seconds": 3600,
-            "max": 2
-          }
-        ]
-      }
+      "account_order": []
     },
     "redjournal.org": {
       "aliases": [
@@ -541,8 +577,7 @@
       ],
       "group": "elsevier",
       "account_order": [
-        "szu",
-        "fudan"
+        "szu"
       ],
       "per_account": {
         "count": "successful_pdf",
@@ -579,8 +614,7 @@
       ],
       "group": "elsevier",
       "account_order": [
-        "szu",
-        "fudan"
+        "szu"
       ],
       "per_account": {
         "count": "successful_pdf",
@@ -631,8 +665,7 @@
       ],
       "group": "elsevier",
       "account_order": [
-        "szu",
-        "fudan"
+        "szu"
       ],
       "per_account": {
         "count": "successful_pdf",
@@ -650,8 +683,7 @@
       ],
       "group": "elsevier",
       "account_order": [
-        "szu",
-        "fudan"
+        "szu"
       ],
       "per_account": {
         "count": "successful_pdf",
@@ -669,8 +701,7 @@
       ],
       "group": "elsevier",
       "account_order": [
-        "szu",
-        "fudan"
+        "szu"
       ],
       "per_account": {
         "count": "successful_pdf",

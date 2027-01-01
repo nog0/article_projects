@@ -5,6 +5,8 @@ import subprocess
 import sys
 import threading
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -145,6 +147,20 @@ class CloudflareClickerTests(unittest.TestCase):
 
         self.assertIn(("activate",), events)
         self.assertFalse(clicker._done)
+
+    def test_linux_pointer_does_not_fall_back_to_pyautogui(self):
+        stderr = StringIO()
+        with patch.object(cloudflare_click, "IS_LINUX", True), \
+                patch.object(cloudflare_click, "_X11Pointer", side_effect=RuntimeError("no display")), \
+                patch.object(cloudflare_click, "_PyAutoGUIPointer") as fallback, \
+                patch.object(cloudflare_click, "_pointer", None), \
+                patch.object(cloudflare_click, "_pointer_checked", False), \
+                redirect_stderr(stderr):
+            pointer = cloudflare_click._get_pointer()
+
+        self.assertIsNone(pointer)
+        fallback.assert_not_called()
+        self.assertIn("X11: RuntimeError: no display", stderr.getvalue())
 
     def test_interaction_lock_is_shared_across_processes(self):
         script = (
