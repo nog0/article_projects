@@ -81,8 +81,6 @@ const page = {
     quotaHost: location.hostname,
     quotaStatus: responseStatus,
     quotaArticle: !challenge && Boolean(document.querySelector('meta[name="citation_doi" i]')?.content),
-    quotaBlocked: responseStatus === 403 && /^(your (?:ip|account) (?:has been|is) blocked|access suspended)/i.test(document.title),
-    forbidden: responseStatus === 403,
     inlinePdf: document.contentType === 'application/pdf',
     startedAt: performance.timeOrigin,
     pdfUrl: null,
@@ -138,8 +136,86 @@ return link;
 """
 
 
+@contextmanager
+def _download_trace(browser, tab, article_id, staging, destination):
+    """Observe Chrome events before DrissionPage removes finished missions between polls."""
+    serial = getattr(domain_limits.CURRENT.get(), "serial", "")
+    prefix = f"序号 {serial} {article_id}" if serial else article_id
+
+    def log(message):
+        print(f"[下载] {prefix} {message}", flush=True)
+
+    driver = browser._driver
+    manager = browser._dl_mgr
+    begin = "Browser.downloadWillBegin"
+    progress = "Browser.downloadProgress"
+    original_begin = driver.event_handlers[begin]
+    original_progress = driver.event_handlers[progress]
+    downloads = {}
+    failures = []
+
+    def on_begin(**event):
+        guid = event["guid"]
+        owner = browser._frames.get(event["frameId"])
+        if owner and owner != tab.tab_id and browser._relation.get(owner) != tab.tab_id:
+            return original_begin(**event)
+        log(f"Chrome 开始下载 guid={guid} 建议文件名={event.get('suggestedFilename')!r}")
+        downloads[guid] = "已开始"
+        try:
+            original_begin(**event)
+        except Exception as error:
+            failures.append(f"DrissionPage 创建下载任务失败 guid={guid} {type(error).__name__}: {error}")
+            log(failures[-1])
+            return
+        mission = manager.missions.get(guid)
+        if mission:
+            log(f"guid={guid} Chrome 临时路径={Path(mission.tmp_path) / guid} "
+                f"DrissionPage 计划路径={Path(mission.folder) / mission.name}")
+
+    def on_progress(**event):
+        guid, state = event["guid"], event["state"]
+        if guid not in downloads:
+            return original_progress(**event)
+        mission = manager.missions.get(guid)
+        if state != downloads[guid]:
+            downloads[guid] = state
+            label = {"inProgress": "传输中", "completed": "下载完成", "canceled": "下载取消"}.get(state, state)
+            log(f"Chrome {label} guid={guid} 已接收={event.get('receivedBytes')}/{event.get('totalBytes')} 字节 "
+                f"filePath={event.get('filePath') or '未提供'}")
+        try:
+            original_progress(**event)
+        except Exception as error:
+            # An unhandled exception here would terminate DrissionPage's event thread.
+            paths = ""
+            if mission:
+                paths = f" 源={Path(mission.tmp_path) / guid} 目标={Path(mission.folder) / mission.name}"
+            failures.append(f"DrissionPage 处理下载事件失败 guid={guid} state={state}{paths} "
+                            f"{type(error).__name__}: {error}")
+            log(failures[-1])
+            return
+        if mission and state == "completed":
+            log(f"guid={guid} DrissionPage 状态={mission.state} 实际保存路径={mission.final_path}")
+
+    log(f"开始监听 暂存目录={staging} 目标文件={destination}")
+    driver.set_callback(begin, on_begin)
+    driver.set_callback(progress, on_progress)
+    try:
+        yield
+    except TimeoutError as error:
+        if failures:
+            raise RuntimeError(failures[-1]) from error
+        raise
+    finally:
+        driver.set_callback(begin, original_begin)
+        driver.set_callback(progress, original_progress)
+        if not downloads:
+            log("本次监听期间未收到 Chrome 下载开始事件")
+        else:
+            log(f"监听结束 {downloads}")
+
+
 def _collect_in_tab(browser, tab, article_url, destination, staging, page_script, article_id, stopped,
-                    *, navigate=True):
+                    *, navigate=True, cleanup):
     from DrissionPage.errors import ContextLostError, ElementLostError, NoRectError
 
     # A reused tab can still show its previous article while a redirect is pending.
@@ -171,11 +247,17 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
             raise CancelledError()
         downloaded = next((path for path in staging.iterdir() if path.is_file()), None)
         if downloaded and tab.wait.downloads_done(timeout=0.5, cancel_if_timeout=False):
-            if downloaded.suffix.lower() != ".pdf":
-                downloaded = downloaded.rename(staging / destination.name)
-            if not is_pdf(downloaded):
-                raise RuntimeError(f"{article_id} 的下载文件不是完整的 PDF。")
-            return downloaded.replace(destination)
+            try:
+                if downloaded.suffix.lower() != ".pdf":
+                    downloaded = downloaded.rename(staging / destination.name)
+                if not is_pdf(downloaded):
+                    raise RuntimeError(f"{article_id} 的下载文件不是完整的 PDF。")
+                saved = downloaded.replace(destination)
+            except OSError as error:
+                print(f"{article_id} 移动 PDF 失败 {downloaded} -> {destination}，{type(error).__name__}: {error}", flush=True)
+                raise
+            print(f"{article_id} PDF 已移动 {downloaded} -> {saved}", flush=True)
+            return saved
 
         # A redirect can start a Chrome download without ever opening a new document.
         missions = browser._dl_mgr.get_tab_missions(tab.tab_id).copy()
@@ -213,7 +295,7 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
                 raise PaidAccessError(f"{article_id} 的出版商允许在线阅读，但已禁用下载。")
             elif page.get("paidAccess"):
                 raise PaidAccessError(f"{article_id} 的出版商页面要求付费或订阅。")
-            elif page["forbidden"]:
+            elif page.get("forbidden"):
                 raise PermissionError(f"{article_id} 的页面返回 HTTP 403。")
             else:
                 if verification_deadline is not None:
@@ -280,6 +362,9 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
                     domain_limits.note_action("点击 PDF 下载按钮", tab)
                     try:
                         control.run_js("if (this.target === '_blank') this.target = '_self';", timeout=5)
+                        if page.get("shortPdfName"):
+                            tab.set.download_file_name("article.pdf")
+                            cleanup.callback(tab.set.download_file_name, None)
                         if control.click(timeout=2):
                             extended_pdf_selected = bool(page.get("extendedPdf"))
                             pdf_source_document = page["startedAt"]
@@ -361,6 +446,7 @@ def _connect_browser(debug_port=None, *, profile_root=None):
     if DEFAULT_PROXY:
         options.set_proxy(DEFAULT_PROXY)
     options.set_argument("--proxy-bypass-list", PROXY_BYPASS_LIST)
+    options.set_argument("--disable-features", "HttpsUpgrades,HttpsFirstModeV2,HttpsFirstBalancedModeAutoEnable")
     options.set_pref("plugins.always_open_pdf_externally", True)
     try:
         with interaction_guard():
@@ -434,7 +520,7 @@ def collect_pdf(article_url: str, destination: Path, *, page_script: str, articl
     # Keep navigation non-blocking so a verification page can be seen while it loads.
     tab.set.load_mode.none()
     try:
-        with TemporaryDirectory(prefix=".pdf-", dir=destination.parent) as directory:
+        with TemporaryDirectory(prefix=".pdf-", dir=destination.parent) as directory, ExitStack() as cleanup:
             staging = Path(directory)
             tab.set.download_path(str(staging))
             try:
@@ -446,10 +532,16 @@ def collect_pdf(article_url: str, destination: Path, *, page_script: str, articl
                     if stopped.is_set():
                         raise CancelledError()
                 if record_sources is not None:
+                    # As in DrissionPage's click.to_download(), route attachments opened
+                    # by a child tab through the initiating tab's path, name and mission.
+                    if tab.tab_id not in manager._waiting_tab:
+                        manager._waiting_tab.add(tab.tab_id)
+                        cleanup.callback(manager._waiting_tab.discard, tab.tab_id)
+                    cleanup.enter_context(_download_trace(browser, tab, article_id, staging, destination))
                     # Retain the download mission even if an attachment finishes before the polling loop sees it.
                     manager.set_flag(tab.tab_id, True)
                 pdf = _collect_in_tab(browser, tab, article_url, destination, staging, page_script, article_id,
-                                      stopped, navigate=navigate)
+                                      stopped, navigate=navigate, cleanup=cleanup)
                 if record_sources is not None or domain_limits.CURRENT.get():
                     download_url = getattr(manager.get_flag(tab.tab_id), "url", "")
                     page_url = ""
@@ -464,6 +556,7 @@ def collect_pdf(article_url: str, destination: Path, *, page_script: str, articl
                     if not tab.wait.downloads_done(timeout=1, cancel_if_timeout=False):
                         # Chrome can finish a download while DrissionPage cancels the pending ones.
                         for mission in browser._dl_mgr.get_tab_missions(tab.tab_id).copy():
+                            print(f"{article_id} 模块主动请求取消下载 guid={mission.id}", flush=True)
                             mission.cancel()
                 raise
     except PageDisconnectedError as error:

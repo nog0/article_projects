@@ -32,7 +32,7 @@
     "101614637": "aacrjournals.org",
     "7600053": "www.sciencedirect.com",
     "7502030": "www.sciencedirect.com",
-    "9315242": "www.cjcrcn.org",
+    "9315242": "article.cjcrcn.org",
     "9502500": "aacrjournals.org",
     "101690685": "www.esmoopen.com",
     "101724904": "www.euoncology.europeanurology.com",
@@ -102,6 +102,12 @@
     "0376374": "www.auajournals.org"
   },
   "sites": {
+    "article.cjcrcn.org": {
+      "aliases": [
+        "www.cjcrcn.org"
+      ],
+      "account_order": []
+    },
     "aacrjournals.org": {
       "min_gap_seconds": 2,
       "aliases": [
@@ -203,6 +209,13 @@
         "fudan",
         "szu"
       ],
+      "journals": {
+        "7603509": {
+          "account_order": [
+            "szu"
+          ]
+        }
+      },
       "per_account": {
         "count": "successful_pdf",
         "windows": [
@@ -389,7 +402,6 @@
         "www.jamanetwork.com"
       ],
       "account_order": [
-        "fudan"
       ],
       "per_account": {
         "count": "successful_pdf",

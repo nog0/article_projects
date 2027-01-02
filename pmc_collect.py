@@ -10,7 +10,7 @@ PMC_ARTICLES_URL = "https://pmc.ncbi.nlm.nih.gov/articles/"
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "sources" / "pmc"
 
 _PMC_PAGE_STATE = PAGE_STATE_JS + """
-if (page.forbidden) return page;
+if (responseStatus === 403) return {...page, forbidden: true};
 
 const article = new URL(arguments[0]);
 const articlePath = article.pathname.replace(/\\/$/, '');

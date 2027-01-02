@@ -11,10 +11,8 @@ import uuid
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import timezone
-from email.utils import parsedate_to_datetime
 from pathlib import Path
-from threading import Event, Lock, Thread
+from threading import Event, Thread
 from urllib.parse import urlsplit
 
 from fudan_login import INSTITUTIONS
@@ -245,16 +243,6 @@ def usage(times, window, now):
     return count, (reset or times[limit - 1] + window["seconds"]) if count >= limit else now
 
 
-def retry_after(value, now):
-    if value and str(value).strip().isdigit():
-        return now + int(value)
-    try:
-        date = parsedate_to_datetime(str(value))
-        return (date if date.tzinfo else date.replace(tzinfo=timezone.utc)).timestamp()
-    except (ValueError, TypeError, OverflowError):
-        return 0
-
-
 @dataclass
 class Wait:
     until: float
@@ -308,6 +296,8 @@ class Ledger:
         if not self.path.exists():
             self.path.touch(mode=0o600, exist_ok=True)
         self.owner = uuid.uuid4().hex
+        # Shared by this run's workers only. Access under the ledger transaction.
+        self.local_pauses = {}
         self.stop = Event()
         self.error = None
         with closing(sqlite3.connect(self.path, timeout=15)) as db:
@@ -321,6 +311,9 @@ class Ledger:
                 db.execute(f"DELETE FROM {table} WHERE ts<=?", (now - WEEK,))
             db.execute("DELETE FROM journal_routes WHERE ts<=?", (now - 30*86400,))
             db.execute("DELETE FROM pauses WHERE until<=?", (now-WEEK,))
+            # Clear obsolete pauses when opening an existing ledger.
+            db.execute("""DELETE FROM pauses WHERE reason IN ('HTTP 429', '站点拒绝访问，请人工核对', '机构限流',
+                                                               '人工验证超时', '机构登录超时', '连续故障')""")
             self._reap(db, now)
 
     @contextmanager
@@ -395,9 +388,16 @@ class Ledger:
         db.execute("DELETE FROM slots WHERE token=?", (token,))
         db.execute("DELETE FROM leases WHERE token=?", (token,))
 
-    def wait(self, db, scope, rule, now, token=""):
+    def pause_until(self, db, scope, now):
         pause = db.execute("SELECT until,reason FROM pauses WHERE scope=? AND until>?", (scope, now)).fetchone()
         result = Wait(*pause) if pause else Wait(now, "")
+        local = self.local_pauses.get(scope)
+        if local and local.until > result.until:
+            return local
+        return result
+
+    def wait(self, db, scope, rule, now, token=""):
+        result = self.pause_until(db, scope, now)
         if scope.startswith("site:") and db.execute(
                 "SELECT 1 FROM slots WHERE scope=? AND token!=?", ("verify:"+scope[5:], token)).fetchone():
             return Wait(float("inf"), "人工验证")
@@ -483,13 +483,23 @@ class Ledger:
         """Atomically claim the DOI and check the remaining download budget."""
         doi = re.sub(r"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)", "", doi.strip().casefold())
         item = hashlib.sha256(doi.encode()).hexdigest()
-        token = uuid.uuid4().hex
+        # Scope failure history to this run while keeping the shared DOI lease.
+        token = self.owner + ":" + uuid.uuid4().hex
         with self.transaction() as (db, now):
             self._reap(db, now)
             journal = journal.strip().upper()
             site = self.predict(db, journal, now, hint)
             if db.execute("SELECT 1 FROM leases WHERE item=?", (item,)).fetchone():
                 return Wait(float("inf"), "同篇正在处理")
+            # Ovid DOI links can pass through LWW verification before the article.
+            # Check the gate without reserving LWW visits or using its accounts.
+            if site == self.policy.host("www.ovid.com"):
+                gateway = self.policy.host("journals.lww.com")
+                if db.execute("SELECT 1 FROM slots WHERE scope=?", ("verify:" + gateway,)).fetchone():
+                    return Wait(float("inf"), "人工验证")
+                pause = self.local_pauses.get("site:" + gateway)
+                if pause and pause.until > now and pause.reason != "连续故障":
+                    return pause
             scopes = {"global": self.policy.global_rule, **self.policy.scopes(site)}
             wait = max((self.wait(db, key, rule, now) for key, rule in scopes.items()), key=Wait.priority)
             if wait.skip:
@@ -615,9 +625,6 @@ class Attempt:
         self.waiting = None
         self.paid = False
         self.school = ""
-        self.responses = {}
-        self.listeners = []
-        self.response_lock = Lock()
         self.finished = False
 
     def check(self, db, now):
@@ -639,12 +646,12 @@ class Attempt:
                        (self.token, self.item, self.site, "", now, "active"))
             self.ledger.record(db, self.token, scopes, now)
 
-    def observe(self, host, *, confirmed=False, challenge=False, status=0, retry=None):
+    def observe(self, host, *, confirmed=False, challenge=False, status=0):
         site = self.policy.host(host)
         if site in IGNORED or not site:
             site = self.site
         if (site == self.site and site in self.touched and not challenge and not self.verifying
-                and (not confirmed or site in self.learned) and status != 429):
+                and (not confirmed or site in self.learned)):
             return
         with self.ledger.transaction() as (db, now):
             self.check(db, now)
@@ -692,19 +699,9 @@ class Attempt:
             if self.verifying != challenge:
                 if challenge:
                     self.ledger.reserve(db, self.token, ["verify:" + site])
-                    self.pause(db, "site:"+site if site != UNKNOWN else "unknown", "人工验证", now+600)
                 else:
                     db.execute("DELETE FROM slots WHERE token=? AND scope LIKE 'verify:%'", (self.token,))
-                    if not db.execute("SELECT 1 FROM slots WHERE scope=?", ("verify:"+site,)).fetchone():
-                        db.execute("DELETE FROM pauses WHERE scope=? AND reason='人工验证'", ("site:"+site if site != UNKNOWN else "unknown",))
                 self.verifying = challenge
-            if status == 429:
-                scope = "site:"+site if site != UNKNOWN else "unknown"
-                prior = db.execute("SELECT until FROM pauses WHERE scope=? AND reason='HTTP 429'", (scope,)).fetchone()
-                delay = self.policy.cooldown * (2 if prior and prior[0] > now-self.policy.cooldown else 1)
-                until = max(now+1, retry_after(retry, now) or now+delay)
-                self.pause(db, scope, "HTTP 429", until)
-                self.waiting = Wait(until, "HTTP 429")
             db.execute("UPDATE attempts_log SET actual=? WHERE token=?", (",".join(self.touched), self.token))
         if self.waiting:
             raise Deferred
@@ -749,9 +746,7 @@ class Attempt:
                 waits = [wait, self.ledger.wait(db, scope, rule, now, self.token)]
                 for key in self.policy.scopes(self.site):
                     # The current article already owns its site and group slots.
-                    pause = db.execute("SELECT until,reason FROM pauses WHERE scope=? AND until>?", (key, now)).fetchone()
-                    if pause:
-                        waits.append(Wait(*pause))
+                    waits.append(self.ledger.pause_until(db, key, now))
                 self.waiting = max(waits, key=Wait.priority)
                 if self.waiting.until <= now and not self.switch_account:
                     self.waiting = None
@@ -767,50 +762,34 @@ class Attempt:
         print(f"机构入口 {self.site}，使用{INSTITUTIONS[school].chinese}。", flush=True)
         return account_school(INSTITUTIONS[school], self.uid)
 
+    def defer_verification(self, reason, site=None):
+        site = site or self.site
+        with self.ledger.transaction() as (db, now):
+            self.check(db, now)
+            if site != UNKNOWN:
+                self.ledger.local_pauses["site:" + site] = Wait(now + 300, reason)
+        # Skip this article even if the site becomes available again during this run.
+        self.waiting = Wait(float("inf"), reason, skip=True)
+
     def signal(self, reason, *, school=None, seconds=None):
         with self.ledger.transaction() as (db, now):
             scope = "school:"+school if school else ("site:"+self.site if self.site != UNKNOWN else "unknown")
             self.pause(db, scope, reason, now+(seconds or self.policy.cooldown))
 
-    def watch(self, tab):
-        self.current_tab = tab
-        # Only navigation responses are relevant. No URLs, cookies or headers are logged.
-        driver = getattr(tab, "driver", None)
-        event = "Network.responseReceived"
-        if not driver or event in getattr(driver, "event_handlers", {}) or driver in self.listeners:
-            return
-
-        def received(response=None, **kwargs):
-            if kwargs.get("type") != "Document" or not response:
-                return
-            try:
-                host = urlsplit(response.get("url", "")).hostname
-            except ValueError:
-                return
-            if host and response.get("status") == 429:
-                retry = next((v for k, v in response.get("headers", {}).items() if k.lower() == "retry-after"), None)
-                with self.response_lock:
-                    self.responses[host] = retry
-
-        driver.set_callback(event, received)
-        self.listeners.append(driver)
-        tab.run_cdp("Network.enable")
-
     def finish(self, outcome):
         if self.finished:
             return
-        for driver in self.listeners:
-            driver.set_callback("Network.responseReceived", None)
-        self.listeners.clear()
         with self.ledger.transaction() as (db, now):
             self.check(db, now)
             if (self.verified_download or outcome == "downloaded") and self.bound and not self.public_only():
                 self.ledger._settle(db, self.site, self.bound_uid, self.item, now)
             if outcome == "failed" and self.site != UNKNOWN and not self.verified_download:
-                recent = db.execute("""SELECT outcome FROM attempts_log WHERE actual=? AND outcome!='active'
-                                     ORDER BY ts DESC LIMIT 2""", (self.site,)).fetchall()
+                recent = db.execute("""SELECT outcome FROM attempts_log
+                                     WHERE token GLOB ? AND actual=? AND outcome!='active'
+                                     ORDER BY ts DESC, rowid DESC LIMIT 2""",
+                                    (self.ledger.owner + ":*", self.site)).fetchall()
                 if recent == [("failed",), ("failed",)]:
-                    self.pause(db, "site:"+self.site, "连续故障", now+self.policy.cooldown)
+                    self.ledger.local_pauses["site:" + self.site] = Wait(now + 300, "连续故障")
             db.execute("UPDATE attempts_log SET outcome=? WHERE token=?", (outcome, self.token))
             self.ledger._release(db, self.token)
         self.finished = True
@@ -835,7 +814,7 @@ def publisher(host, policy):
 
 def watch(tab):
     if task := CURRENT.get():
-        task.watch(tab)
+        task.current_tab = tab
 
 
 def note_action(action, tab=None):
@@ -854,18 +833,15 @@ def page_event(page):
         task.current_domain = host
     if page.get("unsupportedBrowser"):
         reason = "浏览器不支持站点安全验证，请人工核对浏览器或 WebVPN 兼容性"
-        task.waiting = Wait(float("inf"), reason, skip=True)
-        print(f"{task.site} {reason}，本轮跳过该篇。", flush=True)
+        site = publisher(host, task.policy) or task.site
+        task.defer_verification(reason, site)
+        print(f"{site} {reason}，本轮跳过该篇。", flush=True)
         raise Deferred
     if not host:
         return
     site = publisher(host, task.policy)
     challenge = bool(page.get("challenge"))
     status = page.get("quotaStatus") or 0
-    with task.response_lock:
-        if host in task.responses:
-            status = 429
-        retry = task.responses.pop(host, None)
     confirmed = bool(page.get("onArticle") or page.get("paidAccess") or page.get("articleReady")
                      or page.get("quotaArticle") or page.get("inlinePdf"))
     if not site and confirmed and not challenge and not page.get("articleMismatch") and host not in IGNORED:
@@ -873,22 +849,12 @@ def page_event(page):
             site = task.policy.host(host_name(host))
         except ValueError:
             pass
-    if task.bound and status == 429 and host in {
-            INSTITUTIONS[task.school].login_host, INSTITUTIONS[task.school].idp_host}:
-        task.signal("机构限流", school=task.school, seconds=max(task.policy.cooldown,
-                    retry_after(retry, task.ledger.clock()) - task.ledger.clock()))
-        task.waiting = Wait(float("inf"), "机构限流")
-        raise Deferred
-    if site or challenge or status == 429 or task.verifying:
+    if site or challenge or task.verifying:
         task.observe(site, confirmed=confirmed and bool(site) and not page.get("articleMismatch"), challenge=challenge,
-                     status=status, retry=retry)
+                     status=status)
     if page.get("credentialError") and task.bound:
         task.signal("机构认证失败", school=task.school)
         task.waiting = Wait(task.ledger.clock()+task.policy.cooldown, "机构认证失败")
-        raise Deferred
-    if page.get("quotaBlocked") and not challenge:
-        task.signal("站点拒绝访问，请人工核对", seconds=10*365*86400)
-        task.waiting = Wait(float("inf"), "站点拒绝访问，请人工核对")
         raise Deferred
 
 

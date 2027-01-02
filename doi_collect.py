@@ -534,10 +534,26 @@ const cookieState = (cookie = oneTrustCookie()) => {
     return cookie.control ? [page, cookie.control] : page;
 };
 
+if (location.hostname === 'article.cjcrcn.org') {
+    const path = decodeURIComponent(location.pathname).toLowerCase();
+    const expected = decodeURIComponent(resolver.pathname.slice(1)).toLowerCase();
+    const route = path.match(/^\\/(?:en|cn)\\/article\\/doi\\/(.+?)\\/?$/);
+    if (!route) return page;
+    const doi = route[1];
+    if (doi !== expected) return {...page, articleMismatch: doi};
+    page.onArticle = true;
+    page.articleReady = document.readyState === 'complete';
+    // The relative citation_pdf_url resolves to an HTML error page. Use the site's download handler.
+    if (!arguments[1] || !page.articleReady || typeof window.downloadpdf !== 'function') return page;
+    const button = Array.from(document.querySelectorAll('.download-pdf a[onclick]'))
+        .find(link => isClickable(link) && /^\\s*downloadpdf\\s*\\(/.test(link.getAttribute('onclick')));
+    // CJCR uses the entire article title as the filename, which can exceed Windows' path limit.
+    return button ? [{...page, shortPdfName: true}, button] : page;
+}
+
 // LWW DOI URLs are redirects. Wait for Ovid instead of following generic links on the intermediate page.
 if (location.hostname === 'journals.lww.com' && /^\\/10\\.\\d{4,9}\\//i.test(location.pathname)) return page;
 if (location.origin === 'https://www.ovid.com' || location.origin === 'https://ovid.com') {
-    if (page.forbidden) return page;
     const consent = cookieState(ovidCookie(isClickable));
     if (consent) return consent;
     const article = ovidArticle(isClickable, normalize);
@@ -580,7 +596,7 @@ const purchaseLabel = /^(?:(?:buy|purchase) (?:this )?(?:article(?: access| pdf)
 const subscriptionNotice = /\\b(?:this is a preview of subscription content|subscription (?:is )?required to (?:access|read|view) (?:this|the) (?:full )?(?:article|text|content))\\b/i;
 
 if (location.origin === 'https://jnm.snmjournals.org') {
-    if (page.forbidden || !location.pathname.startsWith('/content/')) return page;
+    if (!location.pathname.startsWith('/content/')) return page;
     const expected = decodeURIComponent(resolver.pathname.slice(1)).toLowerCase();
     const cited = normalize(document.querySelector('meta[name="citation_doi" i]')?.content).toLowerCase();
     if (!cited) return page;
@@ -616,7 +632,6 @@ if (location.origin === 'https://jnm.snmjournals.org') {
 }
 
 if (location.origin === 'https://www.frontiersin.org' || location.origin === 'https://frontiersin.org') {
-    if (page.forbidden) return page;
     const route = /^\\/(?:journals\\/[^/]+\\/)?articles\\/(10\\.3389\\/[^/]+)\\/(full|pdf)\\/?$/i;
     const article = location.pathname.match(route);
     if (!article) return page;
@@ -646,7 +661,7 @@ if (location.origin === 'https://www.frontiersin.org' || location.origin === 'ht
 if (ashHost) {
     const expected = decodeURIComponent(resolver.pathname.slice(1)).toLowerCase();
     const article = ashArticle(expected, isClickable, normalize);
-    if (!article?.doi || page.forbidden) return page;
+    if (!article?.doi) return page;
     if (article.doi !== expected) return {...page, articleMismatch: article.doi};
     const consent = cookieState();
     if (consent) return consent;
@@ -661,7 +676,7 @@ if (ashHost) {
 
 if (location.origin === oupOrigin) {
     const article = oupArticle();
-    if (!article?.doi || page.forbidden) return page;
+    if (!article?.doi) return page;
     const expectedDoi = decodeURIComponent(resolver.pathname.slice(1)).toLowerCase();
     if (article.doi !== expectedDoi) return {...page, articleMismatch: article.doi};
     const consent = cookieState(oupCookie());
@@ -678,7 +693,7 @@ if (location.origin === oupOrigin) {
 }
 
 if (tandfHost.test(location.hostname)) {
-    if (location.protocol !== 'https:' || page.forbidden) return page;
+    if (location.protocol !== 'https:') return page;
     const article = tandfArticle(isClickable);
     if (!article) return page;
     const expectedDoi = decodeURIComponent(resolver.pathname.slice(1)).toLowerCase();
@@ -709,7 +724,7 @@ if (tandfHost.test(location.hostname)) {
 
 const isJama = /^(?:www\\.)?jamanetwork\\.com$/.test(location.hostname);
 if (isJama || jamaWebVpnOrigin) {
-    if (location.protocol !== 'https:' || page.forbidden) return page;
+    if (location.protocol !== 'https:') return page;
     const proxyRoute = jamaWebVpnOrigin && location.origin === jamaWebVpnOrigin &&
         location.pathname.match(/^\\/https\\/[^/]+(\\/journals\\/.+)$/i);
     const articlePath = jamaWebVpnOrigin ? proxyRoute?.[1] : location.pathname;
@@ -754,7 +769,7 @@ if (isJama || jamaWebVpnOrigin) {
 }
 
 if (location.hostname === 'www.ingentaconnect.com' || location.hostname === 'ingentaconnect.com') {
-    if (page.forbidden || !location.pathname.startsWith('/content/')) return page;
+    if (!location.pathname.startsWith('/content/')) return page;
     const expectedDoi = decodeURIComponent(resolver.pathname.slice(1)).toLowerCase();
     const route = location.pathname.match(/^\\/content\\/(10\\.[0-9]+(?:\\.[0-9]+)*\\/.+?)\\/?$/i);
     const routeDoi = route ? decodeURIComponent(route[1]).toLowerCase() : '';
@@ -814,7 +829,6 @@ if (location.hostname === 'www.ingentaconnect.com' || location.hostname === 'ing
 const jnccnHost = /^(?:www\\.)?jnccn\\.org$/i;
 if (jnccnHost.test(location.hostname)) {
     if (location.protocol !== 'https:') return page;
-    if (page.forbidden) return page;
 
     const article = location.pathname
         .replace(/^\\/configurable\\/content\\//i, '/').replace(/\\$002f/gi, '/')
@@ -840,7 +854,7 @@ if (jnccnHost.test(location.hostname)) {
 }
 
 if (location.hostname === 'jitc.bmj.com') {
-    if (location.protocol !== 'https:' || page.forbidden) return page;
+    if (location.protocol !== 'https:') return page;
     const articlePath = path => path.replace(/^\\/content\\/jitc\\//i, '/content/').replace(/\\/$/, '');
     const article = articlePath(location.pathname).replace(/\\.(?:abstract|full)$/i, '');
     if (!article.startsWith('/content/') || /\\.pdf$/i.test(article)) return page;
@@ -871,7 +885,7 @@ if (location.hostname === 'jitc.bmj.com') {
 }
 
 if (location.hostname === 'spj.science.org') {
-    if (location.protocol !== 'https:' || page.forbidden) return page;
+    if (location.protocol !== 'https:') return page;
     const article = location.pathname.match(/^\\/doi\\/(?:(?:abs|full)\\/)?(10\\..+?)\\/?$/i);
     if (!article) return page;
     const expectedDoi = decodeURIComponent(resolver.pathname.slice(1)).toLowerCase();
@@ -914,7 +928,6 @@ if (location.hostname === 'spj.science.org') {
 
 const isSpringerLink = location.hostname === 'link.springer.com';
 if (isSpringerLink || natureHost(location.hostname)) {
-    if (page.forbidden) return page;
     const consent = springerNatureCookie(isShown);
     if (consent) return [{...page, cookiePrompt: true}, consent.control];
     const inspect = isSpringerLink ? springerLinkArticle : natureArticle;
@@ -942,7 +955,7 @@ const jacc = isJaccOrigin(location.origin) || Boolean(proxyRoute);
 if (location.origin === rsnaOrigin || jacc) {
     const prefix = proxyRoute ? proxyRoute[1] : '';
     const article = atyponDoiPage(location.pathname.slice(prefix.length));
-    if (!article || page.forbidden) return page;
+    if (!article) return page;
     const expected = decodeURIComponent(resolver.pathname.slice(1)).toLowerCase();
     const cited = normalize(document.querySelector('meta[name="publication_doi" i], meta[name="citation_doi" i]')?.content);
     for (const doi of [article.doi, cited]) {
@@ -959,7 +972,9 @@ if (location.origin === rsnaOrigin || jacc) {
     }
     page.onArticle = !article.pdf;
     page.articleReady = document.readyState === 'complete';
-    if (!page.articleReady) return page;
+    // RSNA's article PDF icon can be usable while unrelated resources are still loading.
+    const earlyRsnaArticle = !jacc && page.onArticle && document.readyState === 'interactive';
+    if (!page.articleReady && !earlyRsnaArticle) return page;
 
     // The purchase page includes a PDF URL even when the article is locked.
     const paywall = jacc && [...document.querySelectorAll('.denial-block')].some(block =>
@@ -1001,7 +1016,7 @@ if (ajrProxy || location.origin === 'https://www.ajronline.org' || location.orig
     const route = (url, base = prefix) => url.pathname.slice(base.length)
         .match(/^\\/doi\\/(?:(abs|abstract|full|epdf|pdf|pdfdirect)\\/)?(10\\.\\d{4,9}\\/[^/]+)\\/?$/i);
     const article = route(location);
-    if (!article || page.forbidden) return page;
+    if (!article) return page;
     const expected = decodeURIComponent(resolver.pathname.slice(1)).toLowerCase();
     const cited = normalize(document.querySelector('meta[name="publication_doi" i], meta[name="citation_doi" i]')?.content);
     for (const doi of [decodeURIComponent(article[2]), cited]) {
@@ -1063,7 +1078,6 @@ if (isScience || isAua || isAsco(location.hostname)) {
         page.articleMismatch = article.doi !== expectedDoi ? article.doi : citedDoi;
         return page;
     }
-    if (page.forbidden) return page;
     page.onArticle = !article.pdf;
     page.articleReady = document.readyState === 'complete';
     if (isScience) {
@@ -1165,7 +1179,6 @@ if (isWiley) {
         else page.paidAccess = true;
         return page;
     }
-    if (page.forbidden) return page;
 
     if (article.cookiePrompt) return [{...page, cookiePrompt: true}, article.consent];
     if (article.reader) {
@@ -1194,7 +1207,6 @@ if (isWiley) {
 }
 
 if (isScienceDirect) {
-    if (page.forbidden) return page;
     const consent = cookieState();
     if (consent) return consent;
 
@@ -1218,7 +1230,6 @@ if (isScienceDirect) {
 }
 
 if (isElsevierSubscriptionJournal) {
-    if (page.forbidden) return page;
     const consent = cookieState();
     if (consent) return consent;
 
@@ -1235,7 +1246,6 @@ if (isElsevierSubscriptionJournal) {
 }
 
 if (isEsmoOpen || isLancet) {
-    if (page.forbidden) return page;
     const consent = cookieState();
     if (consent) return consent;
 
@@ -1267,7 +1277,7 @@ const aacrPurchaseLabel = isAacrArticle &&
     Array.from(document.querySelectorAll('h1')).some(heading =>
         isVisible(heading) && /\\bavailable to purchase$/i.test(normalize(heading.innerText)));
 
-// A generic sign-in prompt, HTTP 403 or missing PDF link does not establish paid access.
+// A generic sign-in prompt or missing PDF link does not establish paid access.
 page.paidAccess = aacrPurchaseLabel ||
     subscriptionNotice.test(normalize(accessRegion?.innerText)) ||
     (Boolean(document.querySelector('h1, meta[name="citation_title"]')) &&
@@ -1275,7 +1285,7 @@ page.paidAccess = aacrPurchaseLabel ||
             !control.closest('footer, nav') && isVisible(control) &&
             [control.innerText, control.getAttribute('aria-label'), control.value].some(
                 label => purchaseLabel.test(normalize(label)))));
-if (page.paidAccess || page.forbidden) return page;
+if (page.paidAccess) return page;
 
 if (isCell) {
     const cookieBanner = document.querySelector('#onetrust-banner-sdk');

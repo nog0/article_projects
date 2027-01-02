@@ -65,6 +65,8 @@ return qr || /企业微信.{0,15}(?:确认|扫码|验证|动态码)|(?:请输入
 COOKIE_ACTIONS = {"cookie_settings", "cookie_confirm", "springer_cookies"}
 COOKIE_RETRY_INTERVAL = 1.5
 COOKIE_MAX_CLICKS = 3
+ASCO_RETRY_INTERVAL = 3
+ASCO_MAX_CLICKS = 3
 
 ACTION_LABELS = {
     "ovid_institution": "Access through Ovid",
@@ -157,7 +159,7 @@ if (ashHost) {
     const article = ashArticle(arguments[1], enabled, normalize);
     if (!article?.doi) return page;
     page.citedDoi = article.doi;
-    if (article.doi !== arguments[1] || page.forbidden || document.readyState !== 'complete') return page;
+    if (article.doi !== arguments[1] || document.readyState !== 'complete') return page;
     if (article.pdf) return on('download', null);
     if (article.institution) return on('ash_institution', article.institution);
     if (article.purchase) page.paidAccess = true;
@@ -194,7 +196,7 @@ if (wiley) {
     if (!article) return page;
     page.citedDoi = article.doi;
     if (article.doi !== arguments[1]) return page;
-    // Wiley can return HTTP 403 before the ePDF reader renders its access controls.
+    // Wait for the Wiley ePDF reader to render its access controls.
     if (!article.reader && article.denied && article.button &&
         !article.button.pathname.toLowerCase().startsWith('/doi/pdfdirect/')) return on('wiley_pdf', article.button);
     if (article.denied && document.readyState === 'complete') {
@@ -202,13 +204,12 @@ if (wiley) {
         if (article.reader && !article.restricted) return {...page, waitingForWileyAccess: true};
         return on('wiley_institution', null);
     }
-    if (article.reader && page.forbidden) return {...page, waitingForWileyAccess: true};
     if (article.cookiePrompt) return on('download', null);
     if (article.reader) {
-        if (!page.forbidden && (article.pdfUrl || article.readerMenu)) {
+        if (article.pdfUrl || article.readerMenu) {
             return on('download', null);
         }
-    } else if (!page.forbidden && article.button) {
+    } else if (article.button) {
         if (article.hasAccess) return on('download', null);
         if (!article.button.pathname.toLowerCase().startsWith('/doi/pdfdirect/')) return on('wiley_pdf', article.button);
     }
@@ -219,7 +220,7 @@ if (scienceDirect) {
     const article = scienceDirectArticle(findIn, visible, normalize);
     if (article) {
         page.citedDoi = citedDoi;
-        if (citedDoi !== arguments[1] || page.forbidden) return page;
+        if (citedDoi !== arguments[1]) return page;
         if (article.view) return on('download', null);
         if (article.subscriptionUnavailable) {
             page.subscriptionUnavailable = article.subscriptionUnavailable;
@@ -234,7 +235,7 @@ if (elsevierSubscriptionJournal) {
     const article = elsevierSubscriptionArticle(findIn, enabled, normalize);
     if (article) {
         page.citedDoi = citedDoi;
-        if (citedDoi !== arguments[1] || page.forbidden || document.readyState !== 'complete') return page;
+        if (citedDoi !== arguments[1] || document.readyState !== 'complete') return page;
         const returnedFromLogin = arguments[6];
         if (article.denied || (returnedFromLogin && !article.download && article.restricted)) {
             page.subscriptionUnavailable = returnedFromLogin ? campus.zh : '当前机构';
@@ -252,7 +253,7 @@ if (lancet) {
     const article = elsevierAccessArticle(lancetHost, findIn, enabled);
     if (article?.onArticle) {
         page.citedDoi = citedDoi;
-        if (citedDoi !== arguments[1] || page.forbidden || document.readyState !== 'complete') return page;
+        if (citedDoi !== arguments[1] || document.readyState !== 'complete') return page;
         if (article.download) return on('download', null);
         if (article.getAccess && !arguments[4]) return on('get_access', article.getAccess);
     }
@@ -320,7 +321,7 @@ const inspection = inspectAccess(arguments[0], accessDoi, false, campus.en, fals
 const accessState = Array.isArray(inspection) ? inspection[0] : inspection;
 if (accessState?.subscriptionUnavailable) return accessState;
 if (['get_access', 'institution', 'publisher_access', 'wiley_institution', 'organization', 'another', 'search',
-     'select', 'submit', 'skip'].includes(accessState?.action) && !accessState.forbidden) {
+     'select', 'submit', 'skip'].includes(accessState?.action)) {
     accessState.paidAccess = true;
     return accessState;
 }
@@ -334,7 +335,6 @@ const normalize = value => (value || '').trim().replace(/\s+/g, ' ');
 const on = (action, control) => [{...page, action}, control];
 const cookie = ovidCookie(enabled);
 if (cookie) return on(cookie.step, cookie.control);
-if (page.forbidden) return page;
 
 if (location.hostname === 'login.wolterskluwer.com') {
     if (document.readyState !== 'complete') return page;
@@ -345,7 +345,7 @@ if (location.hostname === 'login.wolterskluwer.com') {
 if (location.hostname === 'wayfinder.openathens.net') {
     // A returning browser sees a saved institution button instead of the search field.
     const option = [...document.querySelectorAll('button.wayfinder-item, tr.wayfinder-item[role="button"]')]
-        .find(el => enabled(el) && normalize(el.innerText).replace(/^access through /i, '') === arguments[3]);
+        .find(el => enabled(el) && campusName.test(normalize(el.innerText).replace(/^access through /i, '')));
     if (option) return on('ovid_select', option);
     const field = document.querySelector('input#type-ahead');
     if (enabled(field) && !field.readOnly && field.value !== arguments[3]) return on('ovid_search', field);
@@ -411,7 +411,7 @@ if (!article) return page;
 const doiMeta = isAua || isScience ? 'meta[name="publication_doi" i], meta[name="citation_doi" i]' : 'meta[name="citation_doi" i]';
 const citedDoi = normalize(document.querySelector(doiMeta)?.content).toLowerCase();
 page.citedDoi = article.doi === arguments[1] && citedDoi ? citedDoi : article.doi;
-if (page.citedDoi !== arguments[1] || page.forbidden || document.readyState === 'loading') return page;
+if (page.citedDoi !== arguments[1] || document.readyState === 'loading') return page;
 if (arguments[2]) {
     page.action = 'download';
     return page;
@@ -431,16 +431,23 @@ if (isScience) {
 if (isAua) {
     if (document.readyState !== 'complete') return page;
     if (!auaAccessDenied(visible)) return on('download', null);
-    // The restricted reader returns HTTP 403. Use the article's login dialog instead.
+    // Use the article's login dialog for restricted readers.
     const login = find('a.show-login', /^(?:login\s*\|\s*register|sign in)$/i);
     if (!visible(document.querySelector('.login-popup .institution-login')) && login &&
         login.origin === location.origin && login.pathname === '/action/showLogin') return on('aua_login', login);
 }
 const access = find('a.btn--access, button.btn--access', /^get access$/i);
-if (access && !arguments[5]) return on('asco_get_access', access);
 const institution = find('a[href*="/action/ssostart"]', /^(?:institutional log.?in|(?:sign|log) in (?:via|through) your institution)$/i);
 if (institution && institution.origin === location.origin && institution.pathname === '/action/ssostart') {
     return on('atypon_institution', institution);
+}
+if (access && /^(?:www\.)?ascopubs\.org$/i.test(location.hostname)) {
+    // Clicking an open panel again can close it while the login link is loading.
+    if (access.getAttribute('aria-expanded') === 'true') return page;
+    const target = access.getAttribute('data-bs-target') || access.getAttribute('data-target') || access.hash;
+    const panelId = access.getAttribute('aria-controls') || (target?.startsWith('#') && target.slice(1));
+    if (panelId && visible(document.getElementById(panelId))) return page;
+    return on('asco_get_access', access);
 }
 return page;
 """
@@ -466,7 +473,7 @@ if (location.origin === discoveryOrigin && location.pathname === '/') {
 const article = oupArticle();
 if (!article?.doi) return page;
 page.citedDoi = article.doi;
-if (article.doi !== arguments[1] || page.forbidden) return page;
+if (article.doi !== arguments[1]) return page;
 const cookies = oupCookie();
 if (cookies) return on(cookies.step, cookies.control);
 if (document.readyState !== 'complete') return page;
@@ -520,7 +527,7 @@ if (location.pathname === '/action/ssostart') {
 const article = tandfArticle(enabled);
 if (!article) return page;
 page.citedDoi = [article.doi, article.citedDoi].find(value => value && value !== expectedDoi) || article.doi;
-if (page.citedDoi !== expectedDoi || page.forbidden || document.readyState !== 'complete') return page;
+if (page.citedDoi !== expectedDoi || document.readyState !== 'complete') return page;
 if (article.download || article.reader) return {...page, action: 'download'};
 if (article.restricted && (article.campusAccess || arguments[2])) {
     return {...page, subscriptionUnavailable: campus.zh};
@@ -530,7 +537,6 @@ return article.institution ? on('tandf_institution', article.institution) : page
 
 
 _SPRINGER_NATURE_ACCESS_PAGE = (PAGE_STATE_JS + SPRINGER_NATURE_WEB_JS + NATURE_ARTICLE_JS + SPRINGER_LINK_ARTICLE_JS + r"""
-if (page.forbidden) return page;
 const shown = element => element && !!element.getClientRects().length &&
     getComputedStyle(element).visibility === 'visible' && !element.closest('[inert], [aria-hidden="true"]');
 const enabled = control => shown(control) && !control.matches(':disabled, [aria-disabled="true"]');
@@ -592,7 +598,7 @@ const doiArticle = /^\/https\/[^/]+\/doi\/(?:(?:abs|abstract|full)\/)?10\.(?:221
 if (article || doiArticle) {
     const metadata = doiArticle ? 'meta[name="publication_doi" i], meta[name="citation_doi" i]' : 'meta[name="citation_doi" i]';
     page.citedDoi = document.querySelector(metadata)?.content.trim().toLowerCase();
-    if (page.citedDoi && !page.forbidden) page.action = 'download';
+    if (page.citedDoi) page.action = 'download';
     return page;
 }
 const visible = element => element && element.getClientRects().length &&
@@ -743,7 +749,7 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
     organization_selected = False
     returned_to_article = False
     performed = set()
-    cookie_clicks = {}
+    panel_clicks = {}
     atypon_auth_tab = None
     elsevier_journal_auth_tab = None
     last_host = None
@@ -848,8 +854,7 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                 domain_limits.watch(tab)
                 for page in pages:
                     selected = organization_selected and (not atypon or tab.tab_id == atypon_auth_tab)
-                    access_opened = (atypon or oup) and any(action in {"asco_get_access", "oup_get_access"}
-                                                          for _, _, action in performed)
+                    access_opened = oup and any(action == "oup_get_access" for _, _, action in performed)
                     elsevier_returned_from_login = (
                         host in ELSEVIER_SUBSCRIPTION_JOURNAL_HOSTS and tab.tab_id == elsevier_journal_auth_tab
                     )
@@ -904,27 +909,30 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                         return tab
                     if state.get("waitingForWileyAccess"):
                         continue
-                    if state.get("forbidden") and action not in {"wiley_institution", "wiley_access", "wiley_pdf"}:
-                        raise PermissionError(f"{doi} 的机构访问页面返回 HTTP 403。")
                     key = (page.tab_id, state["startedAt"], action)
-                    # Reinspect the live DOM each pass. A click can succeed while the
-                    # overlay stays open. Settings and confirmation are separate steps.
-                    if action in COOKIE_ACTIONS:
-                        attempts, retry_at = cookie_clicks.get(key, (0, 0))
+                    # Reinspect the live DOM each pass. A successful click does not
+                    # guarantee that the requested panel opened or closed.
+                    if action in COOKIE_ACTIONS or action == "asco_get_access":
+                        asco_access = action == "asco_get_access"
+                        attempts, retry_at = panel_clicks.get(key, (0, 0))
                         if monotonic() < retry_at:
                             continue
                         label = ACTION_LABELS[action]
-                        if attempts >= COOKIE_MAX_CLICKS:
+                        if asco_access and attempts >= ASCO_MAX_CLICKS:
+                            raise RuntimeError(f"{doi} 在 {host} 操作“{label}”{attempts} 次后仍未检测到登录面板或机构登录入口。")
+                        if not asco_access and attempts >= COOKIE_MAX_CLICKS:
                             raise RuntimeError(f"{doi} 在 {host} 操作“{label}”{attempts} 次后 Cookie 弹窗仍未关闭或切换。")
                         if not control:
                             continue
                         domain_limits.note_action(label, tab)
                         clicked = control.click(timeout=2)
-                        cookie_clicks[key] = (attempts + 1, monotonic() + COOKIE_RETRY_INTERVAL)
+                        interval = ASCO_RETRY_INTERVAL if asco_access else COOKIE_RETRY_INTERVAL
+                        panel_clicks[key] = (attempts + 1, monotonic() + interval)
                         if attempts == 0:
                             deadline = monotonic() + PAGE_TIMEOUT
                         result_label = "已点击" if clicked else "点击未确认"
-                        print(f"{doi} {result_label} {label}（第 {attempts + 1} 次），检查弹窗状态。", flush=True)
+                        check = "登录面板" if asco_access else "弹窗状态"
+                        print(f"{doi} {result_label} {label}（第 {attempts + 1} 次），检查{check}。", flush=True)
                         break
                     if ((not control and action not in {"wiley_institution", "webvpn_open_article"}) or key in performed
                             or (action == "publisher_access" and authentication_started)):
@@ -1028,8 +1036,6 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
             verification_tab_id = None
             deadline = now + PAGE_TIMEOUT
         if manual_deadline is not None and now >= manual_deadline:
-            if (task := domain_limits.CURRENT.get()) and waiting_for in {manual_login, SZU_VERIFICATION_PROMPT}:
-                task.signal("机构登录超时", school=school.key)
             raise VerificationTimeoutError(f"{doi} 等待{waiting_for}超过 {VERIFICATION_TIMEOUT} 秒。")
         if waiting_for is None and now >= deadline:
             if reuse_webvpn and initial.tab_id in browser.tab_ids:

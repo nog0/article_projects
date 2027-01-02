@@ -65,8 +65,9 @@ class PasswordLoginTests(unittest.TestCase):
 
 
 class LoginFocusTests(unittest.TestCase):
-    def cookie_flow(self, steps):
-        tab = self.tab("https://id.elsevier.com/as/authorization.oauth2")
+    def panel_flow(self, steps, *, asco=False):
+        url = "https://ascopubs.org/doi/10.1200/jco-24-01532" if asco else "https://id.elsevier.com/as/authorization.oauth2"
+        tab = self.tab(url)
         tab.get_frames = lambda *args, **kwargs: []
         controls = []
         states = []
@@ -77,22 +78,30 @@ class LoginFocusTests(unittest.TestCase):
             states.append([{"action": action, "challenge": False, "startedAt": 1}, control])
         tab.run_js = Mock(side_effect=states)
         browser = SimpleNamespace(get_tabs=lambda: [tab])
-        with patch.object(institution_collect, "sleep"), \
-                patch.object(institution_collect, "monotonic", side_effect=range(100)):
+        with patch.object(institution_collect, "sleep") as sleep, \
+                patch.object(institution_collect, "monotonic", side_effect=lambda: sleep.call_count * 1.5):
             result = institution_collect._wait_for_publisher_access(
                 browser, "https://doi.org/10.1234/test", "10.1234/test", set(),
-                initial=tab, navigate=False,
+                initial=tab, navigate=False, atypon=asco,
             )
         self.assertIs(result, tab)
         return [c.click.call_count for c in controls]
 
     def test_cookie_rechecks_confirmation_and_stops_after_closing(self):
-        self.assertEqual(self.cookie_flow(["cookie_settings", "cookie_confirm", "cookie_confirm", "download"]),
+        self.assertEqual(self.panel_flow(["cookie_settings", "cookie_confirm", "cookie_confirm", "download"]),
                          [1, 1, 1, 0])
 
     def test_cookie_stuck_has_bounded_retries(self):
         with self.assertRaisesRegex(RuntimeError, "Cookie 弹窗"):
-            self.cookie_flow(["cookie_confirm"] * 4)
+            self.panel_flow(["cookie_confirm"] * 4)
+
+    def test_asco_retries_stuck_button_until_login_appears(self):
+        steps = ["asco_get_access"] * 3 + ["atypon_institution", "download"]
+        self.assertEqual(self.panel_flow(steps, asco=True), [1, 0, 1, 1, 0])
+
+    def test_asco_stuck_button_has_bounded_retries(self):
+        with self.assertRaisesRegex(RuntimeError, "ASCO Get Access.*3 次"):
+            self.panel_flow(["asco_get_access"] * 7, asco=True)
 
     def wait(self, tab, stopped, *, school=FUDAN, try_submit=None):
         class FakeLogin:

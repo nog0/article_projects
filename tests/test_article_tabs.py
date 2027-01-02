@@ -3,6 +3,7 @@
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -17,6 +18,23 @@ class ArticleTabTests(unittest.TestCase):
 
     def browser(self, *tabs):
         return Mock(tab_ids=[tab.tab_id for tab in tabs], get_tabs=Mock(return_value=list(tabs)))
+
+    def test_child_download_is_routed_only_during_the_current_article(self):
+        tab = Mock(tab_id="work", url="https://example.org/article")
+        manager = tab.browser._dl_mgr
+        manager._waiting_tab = {"other"}
+        manager.get_flag.return_value = None
+
+        def download(*args, **kwargs):
+            self.assertEqual(manager._waiting_tab, {"work", "other"})
+            return destination
+
+        with TemporaryDirectory() as directory, patch.object(browser_pdf, "_download_trace", return_value=nullcontext()), \
+                patch.object(browser_pdf, "_collect_in_tab", side_effect=download):
+            destination = Path(directory) / "21.pdf"
+            browser_pdf.collect_pdf(tab.url, destination, page_script="", article_id="21",
+                                    tab=tab, record_sources=Mock())
+        self.assertEqual(manager._waiting_tab, {"other"})
 
     def test_open_new_tab_creates_a_background_tab(self):
         browser = Mock()

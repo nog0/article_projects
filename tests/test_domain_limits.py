@@ -95,17 +95,41 @@ class LimitsTest(unittest.TestCase):
         self.now += 50
         self.assertEqual(ledger.claim("article", "124").site, SITE)
 
-    def test_429_pause_and_challenge(self):
+    def test_challenge_pause_ends_after_verification(self):
         task = self.take("a")
         task.observe(SITE, challenge=True)
         self.assertIsInstance(self.ledger.claim("b", hint=SITE), limits.Wait)
         task.observe(SITE)
-        with self.assertRaises(limits.Deferred):
-            task.observe(SITE, status=429, retry="7200")
         task.finish("deferred")
-        self.assertEqual(self.make().claim("c", hint=SITE).until, self.now+7200)
-        self.now += 7200
-        self.assertEqual(self.take("c").uid,"user-a")
+        self.assertIsInstance(self.make().claim("c", hint=SITE), limits.Attempt)
+
+    def test_ovid_waits_for_lww_verification_before_starting_an_attempt(self):
+        self.cfg["sites"]["ovid.com"] = {"aliases": ["www.ovid.com"]}
+        self.cfg["sites"]["journals.lww.com"] = {"min_gap_seconds": 10}
+        self.cfg["journals"]["7707904"] = "www.ovid.com"
+        ledger = self.make()
+        first = ledger.claim("first", "7707904")
+        first.start(self.root / "first.pdf")
+        first.observe("journals.lww.com", challenge=True)
+        for i in range(3):
+            self.now += 2
+            wait = ledger.claim("next", "7707904")
+            self.assertEqual(wait.reason, "人工验证")
+        with ledger.transaction() as (db, now):
+            self.assertEqual(db.execute("SELECT count(*) FROM attempts_log").fetchone()[0], 1)
+        first.observe("www.ovid.com", confirmed=True)
+        first.finish("deferred")
+        # LWW's visit interval is independent of admission to the Ovid article site.
+        second = ledger.claim("next", "7707904")
+        self.assertEqual(second.site, "ovid.com")
+        self.now += 4
+        second.start(self.root / "next.pdf")
+        second.observe("journals.lww.com", challenge=True)
+        second.defer_verification("人工验证超时")
+        second.finish("deferred")
+        self.assertEqual(ledger.claim("third", "7707904").until, self.now + 300)
+        self.now += 300
+        self.assertIsInstance(ledger.claim("third", "7707904"), limits.Attempt)
 
     def test_fixed_windows_and_overflow(self):
         self.assertEqual(limits.usage([99,97,94], {"seconds":10,"max":2}, 100), (3,107))
@@ -305,7 +329,7 @@ class LimitsTest(unittest.TestCase):
         self.assertEqual(self.take("two", ledger, "other.org").uid,"user-a")
         self.assertEqual(ledger.claim("open", hint=SITE, authenticated=False).uid, "")
 
-    def test_unsupported_browser_defers_without_verification_pause(self):
+    def test_unsupported_browser_pauses_only_this_runs_site_for_five_minutes(self):
         task = self.take("unsupported")
         token = limits.CURRENT.set(task)
         try:
@@ -318,38 +342,39 @@ class LimitsTest(unittest.TestCase):
         finally:
             limits.CURRENT.reset(token)
             task.finish("deferred")
+        wait = self.ledger.claim("next", hint="www.example.org")
+        self.assertEqual(wait.until, self.now + 300)
+        self.assertFalse(wait.skip)
+        self.assertIsInstance(self.make().claim("restart", hint=SITE), limits.Attempt)
+        self.now += 299
+        self.assertIsInstance(self.ledger.claim("next", hint=SITE), limits.Wait)
+        self.now += 1
         self.assertIsInstance(self.ledger.claim("next", hint=SITE), limits.Attempt)
 
-    def test_chrome_headers_and_widget(self):
-        class Driver:
-            def __init__(self):
-                self.event_handlers = {}
+    def test_consecutive_failures_pause_only_the_current_run_for_five_minutes(self):
+        other = self.make()
+        self.take("a").finish("failed")
+        self.take("b").finish("failed")
+        self.take("other", other).finish("failed")
+        self.take("c").finish("failed")
+        wait = self.ledger.claim("next", hint=SITE)
+        self.assertEqual((wait.reason, wait.until), ("连续故障", self.now + 300))
+        self.take("independent", other).finish("failed")
+        self.take("restart", self.make()).finish("deferred")
+        self.now += 299
+        self.assertIsInstance(self.ledger.claim("next", hint=SITE), limits.Wait)
+        self.now += 1
+        self.assertIsInstance(self.ledger.claim("next", hint=SITE), limits.Attempt)
 
-            def set_callback(self, name, callback):
-                self.event_handlers[name] = callback
-
-        class Tab:
-            driver = Driver()
-
-            def run_cdp(self, method):
-                self.method = method
-
-        task = self.take("start")
-        token = limits.CURRENT.set(task)
-        self.addCleanup(limits.CURRENT.reset, token)
-        tab = Tab()
-        limits.watch(tab)
-        received = tab.driver.event_handlers["Network.responseReceived"]
-        response = dict(status=429, url="https://example.org/paper", headers={"Retry-After":"4500"})
-        received(type="Script", response=response)
-        limits.page_event(dict(quotaHost=SITE, challenge=False))
-        self.assertFalse(task.verifying)
-        received(type="Document", response=response)
-        with self.assertRaises(limits.Deferred):
-            limits.page_event(dict(quotaHost=SITE, quotaStatus=429))
-        self.assertEqual(task.waiting.until, self.now+4500)
-        task.finish("deferred")
-        self.assertIsNone(tab.driver.event_handlers["Network.responseReceived"])
+    def test_retired_pauses_are_cleared_without_affecting_other_reasons(self):
+        with self.ledger.transaction() as (db, now):
+            for scope, reason in [("site:"+SITE, "HTTP 429"), ("unknown", "站点拒绝访问，请人工核对"),
+                                  ("school:fudan", "机构限流"), ("site:other.org", "连续故障"),
+                                  ("school:szu", "机构认证失败")]:
+                db.execute("INSERT INTO pauses VALUES(?,?,?)", (scope, reason, now+7200))
+        with self.make().transaction() as (db, now):
+            self.assertEqual(db.execute("SELECT scope,reason FROM pauses").fetchall(),
+                             [("school:szu", "机构认证失败")])
 
     def test_route_conflict_and_unexpected_touch(self):
         self.cfg["sites"][SITE]["windows"] = [{"seconds":1000,"max":1}]
@@ -376,6 +401,56 @@ class LimitsTest(unittest.TestCase):
         first.finish("paid")
         second.finish("failed")
         self.assertEqual(self.ledger.claim("three", "555").site, SITE)
+
+    def test_verification_timeout_skips_article_but_continues_at_other_site(self):
+        from collections import Counter
+        from browser_pdf import VerificationTimeoutError
+        from limited_collection import collect
+
+        self.cfg["journals"]["456"] = "other.org"
+        self.cfg["sites"]["other.org"] = {"account_order": ["a"], "per_account": self.cfg["sites"][SITE]["per_account"]}
+        policy = self.make().policy
+        jobs = [(dict(item=i, nlm_id=journal), str(i), f"10.1234/{i}", "", "no")
+                for i, journal in enumerate(["123", "123", "456"], 1)]
+        calls = []
+        counts = Counter()
+
+        class Browser:
+            browser = webvpn_session = None
+
+            def __init__(self, port):
+                pass
+
+            def open(self):
+                self.browser = object()
+
+            def close(self):
+                self.browser = None
+
+        def download(browser, doi, resolver, destination, **kwargs):
+            task = limits.CURRENT.get()
+            calls.append(doi)
+            task.observe(task.site, confirmed=True)
+            task.login(FUDAN)
+            if doi.endswith("/1"):
+                task.observe(SITE, challenge=True)
+                raise VerificationTimeoutError("等待人机验证超时")
+            destination.write_bytes(PDF)
+            limits.completed_pdf("", "")
+            return destination, False
+
+        collect(policy, jobs, {i: {} for i in range(1, 4)}, self.root, self.root / "archive",
+                FUDAN, 1, 9222, (0, 0), counts, set(), True, Browser, download, 90)
+        self.assertEqual(calls, ["10.1234/1", "10.1234/3"])
+        self.assertEqual(counts["deferred"], 2)
+        self.assertEqual(counts["downloaded"], 1)
+        self.assertEqual(counts["failed"], 0)
+        with (self.root / "article_report.csv").open(encoding="utf-8-sig", newline="") as report:
+            rows = list(csv.DictReader(report))
+        self.assertEqual(rows[0]["reason"], "人工验证超时")
+        self.assertFalse(rows[0]["next_at"])
+        self.assertTrue(rows[1]["next_at"])
+        self.assertIsInstance(limits.Ledger(policy).claim("restart", hint=SITE), limits.Attempt)
 
     def test_workers_take_next_article_while_first_is_busy(self):
         from collections import Counter
@@ -539,6 +614,14 @@ class LimitsTest(unittest.TestCase):
             validate_accounts(self.ledger.policy)
         self.assertNotIn("local-password", json.dumps(self.ledger.policy.manifest()))
 
+    def test_cjcrcn_uses_one_public_site_for_forecast_and_landing(self):
+        for filename in ("domain_limits.json", "domain_limits.test.json"):
+            policy = limits.Policy(Path(__file__).resolve().parents[1] / "config" / filename)
+            site = policy.journals["9315242"]
+            self.assertEqual(site, "article.cjcrcn.org")
+            self.assertEqual(policy.host("www.cjcrcn.org"), site)
+            self.assertEqual(policy.account_order(site), [])
+
     def test_sample_config(self):
         example = limits.Policy(Path(__file__).resolve().parents[1] / "domain_limits.example.json")
         self.assertEqual(example.host("WWW.ScienceDirect.com."), "sciencedirect.com")
@@ -600,7 +683,7 @@ print(type(result).__name__)
             for rule in [policy.default, *policy.groups.values(), *policy.sites.values()]:
                 self.assertNotIn("windows", rule)
             for site, rule in policy.sites.items():
-                if site == "pubs.rsna.org":
+                if site in {"pubs.rsna.org", "article.cjcrcn.org"}:
                     self.assertFalse(policy.roster(site))
                     self.assertNotIn("per_account", rule)
                     continue
@@ -817,7 +900,8 @@ print(type(result).__name__)
         self.assertEqual(policy.roster("aacrjournals.org"), ["fudan"])
         self.assertNotIn(access.RSNA_HOST, access.WEBVPN_DOI_PREFIXES)
         for site, rule in policy.sites.items():
-            if site == access.RSNA_HOST:
+            if site in {access.RSNA_HOST, "article.cjcrcn.org"}:
+                self.assertFalse(policy.roster(site))
                 continue
             self.assertTrue(policy.roster(site))
             self.assertEqual(rule["per_account"]["windows"], [{"seconds": 3600, "max": 2}])

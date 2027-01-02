@@ -170,8 +170,7 @@ class Queue:
                 if task.waiting and task.waiting.until < float("inf"):
                     self.delays[serial] = task.waiting
                 if record["attempts"] < 3 and not (task.waiting and task.waiting.reason in
-                                                   {"HTTP 429", "指定账号未获该站授权", "无匹配的授权账号",
-                                                    "需核对跨站机构授权", "站点拒绝访问，请人工核对"}):
+                                                   {"指定账号未获该站授权", "无匹配的授权账号", "需核对跨站机构授权"}):
                     self.pending.append(job)
                     self.pending.sort(key=lambda j: self.position[j[1]])
                 elif record["attempts"] >= 3 and not task.waiting:
@@ -258,6 +257,7 @@ def collect(policy, jobs, citations, directory, sources, school, workers, port, 
                     job, task = selected
                     row, serial, doi, resolver, access = job
                     record = queue.reports[serial]
+                    task.serial = serial
                     pdf = path(job)
                     status = "cancelled"
                     failure = None
@@ -307,14 +307,9 @@ def collect(policy, jobs, citations, directory, sources, school, workers, port, 
                         status = "deferred" if record["attempts"] == 1 else "failed"
                         record["reason"] = type(error).__name__
                     except VerificationTimeoutError as error:
-                        failure = error
-                        status = "failed"
-                        record["reason"] = "人工验证超时"
-                        if task.bound and not task.verifying:
-                            task.signal(record["reason"], school=task.school)
-                        else:
-                            task.signal(record["reason"])
-                        queue.stop()
+                        status = "deferred"
+                        task.defer_verification("人工验证超时")
+                        print(f"序号 {serial} {error}，本轮跳过该篇。", flush=True)
                     except PaidAccessError as error:
                         paid_items.add(row["item"])
                         status = "paid"
