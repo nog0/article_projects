@@ -8,6 +8,7 @@ import sqlite3
 import sys
 from collections import Counter
 from contextlib import ExitStack, nullcontext
+from functools import partial
 from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
@@ -15,7 +16,7 @@ from urllib.parse import unquote, urlsplit
 
 import domain_limits
 import limited_collection
-from browser_pdf import DEFAULT_PORT, ArticleMismatchError, isolated_collection_tabs
+from browser_pdf import DEFAULT_PORT, PAGE_TIMEOUT, ArticleMismatchError, isolated_collection_tabs
 from doi_collect import SCIENCE_DIRECT_HOSTS, doi_request
 from fudan_login import (FUDAN, INSTITUTIONS, account_school, institution_key, save_login_interactively,
                          validate_accounts)
@@ -56,17 +57,19 @@ def _doi_route(row, citation, doi_from_link):
         raise
 
 
-def _download(browser, doi, resolver, destination, stopped=None, webvpn_session=None, school=FUDAN):
+def _download(browser, doi, resolver, destination, stopped=None, webvpn_session=None, school=FUDAN,
+              *, page_timeout=PAGE_TIMEOUT):
     source_urls = []
     try:
         pdf = collect_article(browser, doi, resolver, destination, record_sources=source_urls.extend,
-                              stopped=stopped, webvpn_session=webvpn_session, school=school)
+                              stopped=stopped, webvpn_session=webvpn_session, school=school, page_timeout=page_timeout)
     except ArticleMismatchError as error:
         if domain_limits.CURRENT.get():
             raise
         print(f"{error}换用新的 Chrome 会话重试一次。", flush=True)
         with isolated_collection_tabs(1, queue="doi") as [fresh]:
-            pdf = collect_article(fresh.browser, doi, resolver, destination, stopped=stopped, school=school)
+            pdf = collect_article(fresh.browser, doi, resolver, destination, stopped=stopped, school=school,
+                                  page_timeout=page_timeout)
     sciencedirect = any(urlsplit(url).hostname in SCIENCE_DIRECT_DOWNLOAD_HOSTS for url in source_urls)
     return pdf, sciencedirect
 
@@ -104,12 +107,15 @@ class _BrowserLease:
 
 
 def collect_remaining(csv_path, *, output=None, sources_dir=None, debug_port=DEFAULT_PORT, interval=None,
-                      interval_range=None, workers=DEFAULT_WORKERS, test=False, serials=(), institution="fudan", policy=None):
+                      interval_range=None, workers=DEFAULT_WORKERS, test=False, serials=(), institution="fudan", policy=None,
+                      page_timeout=PAGE_TIMEOUT):
     """Process DOI citations and report the records still missing a PDF."""
     school = INSTITUTIONS[institution_key(institution)]
     if policy is None:
         policy = domain_limits.Policy(domain_limits.DEFAULT_POLICY, institution=institution)
     print(f"模块 3 启用配额策略 {policy.digest[:12]}，未单独配置的站点默认使用{school.chinese}。", flush=True)
+    if page_timeout < 1:
+        raise ValueError("--page-timeout 必须是正整数（秒）。")
     if not 1 <= debug_port <= 65535:
         raise ValueError("Chrome 调试端口须在 1 到 65535 之间。")
     if interval_range is None:
@@ -213,7 +219,8 @@ def collect_remaining(csv_path, *, output=None, sources_dir=None, debug_port=DEF
             target.mkdir(parents=True, exist_ok=True)
             limited_collection.collect(
                 policy, jobs, citations, target, sources, school, workers, debug_port, interval_range,
-                counts, paid_items, test, _BrowserLease, _download, SCIENCE_DIRECT_DOWNLOADS_PER_PROFILE,
+                counts, paid_items, test, _BrowserLease, partial(_download, page_timeout=page_timeout),
+                SCIENCE_DIRECT_DOWNLOADS_PER_PROFILE,
             )
         finally:
             if connection is not None:
@@ -242,6 +249,8 @@ def main(argv=None):
     minimum, maximum = DEFAULT_INTERVAL_RANGE
     intervals.add_argument("--interval-range", type=float, nargs=2, metavar=("MIN", "MAX"),
                            help=f"每个浏览器在连续任务之间随机等待的秒数范围，默认 {minimum:g}–{maximum:g} 秒")
+    parser.add_argument("--page-timeout", type=int, default=PAGE_TIMEOUT,
+                        help=f"文章页和机构访问每步等待上限（秒），默认 {PAGE_TIMEOUT}")
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
                         help=f"并发浏览器数，每个浏览器使用独立临时用户数据目录，默认 {DEFAULT_WORKERS}")
     parser.add_argument("--serial", action="append", default=[], help="只处理指定序号，可重复传入")
@@ -275,7 +284,7 @@ def main(argv=None):
         _, counts = collect_remaining(source, output=args.output, sources_dir=args.sources_dir,
                                       debug_port=args.port, interval=args.interval,
                                       interval_range=args.interval_range, workers=args.workers,
-                                      test=args.test, serials=args.serial,
+                                      test=args.test, serials=args.serial, page_timeout=args.page_timeout,
                                       institution=args.institution or state.get("institution") or "fudan", policy=policy)
         print(f"模块 3 结束 {dict(counts)}", flush=True)
         return 1 if counts["failed"] else 2 if counts["deferred"] else 0

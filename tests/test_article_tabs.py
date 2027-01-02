@@ -105,12 +105,15 @@ class ArticleTabTests(unittest.TestCase):
         with patch.object(institution_collect, "open_new_tab",
                           side_effect=AssertionError("must reuse the work tab")), \
                 patch.object(institution_collect, "collect_pdf",
-                             side_effect=[PaidAccessError("paid"), self.pdf]), \
+                             side_effect=[PaidAccessError("paid"), self.pdf]) as download, \
                 patch.object(institution_collect, "close_tab"), \
                 patch.object(institution_collect, "_wait_for_publisher_access", return_value=work) as login:
-            result = institution_collect.collect_article(browser, "10.1234/test", "https://doi.org/10.1234/test", self.pdf)
+            result = institution_collect.collect_article(browser, "10.1234/test", "https://doi.org/10.1234/test",
+                                                        self.pdf, page_timeout=175)
 
         self.assertEqual(result, self.pdf)
+        self.assertEqual([c.kwargs["page_timeout"] for c in download.call_args_list], [175, 175])
+        self.assertEqual(login.call_args.kwargs["page_timeout"], 175)
         self.assertIs(login.call_args.kwargs["initial"], work)
         self.assertNotIn(work.tab_id, login.call_args.args[3])
 

@@ -30,7 +30,7 @@ PROXY_BYPASS_LIST = ";".join(
     [rule for domain in INSTITUTION_DIRECT_DOMAINS for rule in (domain, f"*.{domain}")]
     + sorted(SZU_MANUAL_HOSTS)
 )
-PAGE_TIMEOUT = 60
+PAGE_TIMEOUT = 120
 DOWNLOAD_TIMEOUT = 60
 PDF_START_TIMEOUT = 12
 PDF_MENU_RETRY_DELAY = 2
@@ -223,7 +223,7 @@ def _download_trace(browser, tab, article_id, staging, destination):
 
 
 def _collect_in_tab(browser, tab, article_url, destination, staging, page_script, article_id, stopped,
-                    *, navigate=True, cleanup):
+                    *, navigate=True, cleanup, page_timeout=PAGE_TIMEOUT):
     from DrissionPage.errors import ContextLostError, ElementLostError, NoRectError
 
     # A reused tab can still show its previous article while a redirect is pending.
@@ -235,7 +235,7 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
             pass
         domain_limits.note_action("打开论文页", tab)
         tab.get(article_url, retry=0)
-    deadline = monotonic() + PAGE_TIMEOUT
+    deadline = monotonic() + page_timeout
     verification_deadline = None
     verification_clicker = None
     manual_prompt = None
@@ -313,7 +313,7 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
                 raise PermissionError(f"{article_id} 的页面返回 HTTP 403。")
             else:
                 if verification_deadline is not None:
-                    deadline = monotonic() + (DOWNLOAD_TIMEOUT if downloading else PAGE_TIMEOUT)
+                    deadline = monotonic() + (DOWNLOAD_TIMEOUT if downloading else page_timeout)
                     verification_deadline = None
                     verification_clicker = None
                     if page.get("onArticle"):
@@ -335,7 +335,7 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
                         downloading = inline_save_started = False
                         download_progress.clear()
                         retried_pdf = True
-                        deadline = monotonic() + PAGE_TIMEOUT
+                        deadline = monotonic() + page_timeout
 
                 if page["inlinePdf"] and not inline_save_started:
                     # An existing Chrome profile may open PDFs in its built-in viewer.
@@ -354,7 +354,7 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
                         downloading = extended_pdf_selected = False
                         download_progress.clear()
                         pdf_source_document = None
-                        deadline = monotonic() + PAGE_TIMEOUT
+                        deadline = monotonic() + page_timeout
                     if control:
                         with suppress(ContextLostError, ElementLostError, NoRectError, TimeoutError):
                             control.click(timeout=2)
@@ -370,7 +370,7 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
                         print(f"{article_id} {action}。", flush=True)
                         with suppress(ContextLostError, ElementLostError, NoRectError, TimeoutError):
                             if control.click(timeout=2):
-                                deadline = monotonic() + PAGE_TIMEOUT
+                                deadline = monotonic() + page_timeout
                         next_pdf_menu_click = monotonic() + PDF_MENU_RETRY_DELAY
                 elif control and (not downloading or (page.get("extendedPdf") and not extended_pdf_selected)):
                     domain_limits.note_action("点击 PDF 下载按钮", tab)
@@ -521,7 +521,8 @@ def isolated_collection_tabs(count, *, queue="pmc", preferred_port=None):
 
 
 def collect_pdf(article_url: str, destination: Path, *, page_script: str, article_id: str,
-                debug_port: int = DEFAULT_PORT, tab=None, stopped=None, navigate=True, record_sources=None) -> Path:
+                debug_port: int = DEFAULT_PORT, tab=None, stopped=None, navigate=True, record_sources=None,
+                page_timeout: int = PAGE_TIMEOUT) -> Path:
     """Save a PDF and optionally report its download and page URLs to record_sources."""
     from DrissionPage.errors import PageDisconnectedError
 
@@ -563,7 +564,7 @@ def collect_pdf(article_url: str, destination: Path, *, page_script: str, articl
                     # Retain the download mission even if an attachment finishes before the polling loop sees it.
                     manager.set_flag(tab.tab_id, True)
                 pdf = _collect_in_tab(browser, tab, article_url, destination, staging, page_script, article_id,
-                                      stopped, navigate=navigate, cleanup=cleanup)
+                                      stopped, navigate=navigate, cleanup=cleanup, page_timeout=page_timeout)
                 if record_sources is not None or domain_limits.CURRENT.get():
                     download_url = getattr(manager.get_flag(tab.tab_id), "url", "")
                     page_url = ""

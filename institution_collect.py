@@ -732,7 +732,7 @@ def _publisher_pages(tab, host):
 def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial=None, navigate=True,
                                stopped=None, webvpn_url=None, webvpn_session=None, reuse_webvpn=False,
                                atypon=False, oup=False, springer_nature=False,
-                               elsevier_subscription_journal=False, school=FUDAN):
+                               elsevier_subscription_journal=False, school=FUDAN, page_timeout=PAGE_TIMEOUT):
     from DrissionPage.common import Keys
     from DrissionPage.errors import ContextLostError, ElementLostError, NoRectError, PageDisconnectedError
 
@@ -747,7 +747,7 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
             portal_check_at = monotonic() + 15
     elif navigate:
         initial.get(resolver, retry=0)
-    deadline = monotonic() + PAGE_TIMEOUT
+    deadline = monotonic() + page_timeout
     waiting_for = None
     manual_tab = None
     manual_deadline = None
@@ -805,7 +805,7 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                             domain_limits.note_action("重试打开复旦 WebVPN 门户", tab)
                             print(f"{doi} 复旦 WebVPN 仍为空白页，重试打开门户。", flush=True)
                             tab.get(f"{FUDAN_WEBVPN_ORIGIN}/", retry=0)
-                            deadline = monotonic() + PAGE_TIMEOUT
+                            deadline = monotonic() + page_timeout
                             continue
                     elif host and host != FUDAN_WEBVPN_HOST:
                         portal_check_at = None
@@ -907,7 +907,7 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                         print(f"{doi} 机构认证返回首页，重新打开原论文。", flush=True)
                         tab.get(article_url or resolver, retry=0)
                         returned_to_article = True
-                        deadline = monotonic() + PAGE_TIMEOUT
+                        deadline = monotonic() + page_timeout
                         break
                     if cited := state.get("citedDoi"):
                         if cited != doi.lower():
@@ -917,7 +917,7 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                             print(f"{doi} 认证后回到了另一篇文章，重新打开原论文。", flush=True)
                             tab.get(article_url, retry=0)
                             returned_to_article = True
-                            deadline = monotonic() + PAGE_TIMEOUT
+                            deadline = monotonic() + page_timeout
                             break
                         article_url = article_url or _public_url(tab.url)
                     if institution := state.get("subscriptionUnavailable"):
@@ -952,7 +952,7 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                         interval = ASCO_RETRY_INTERVAL if asco_access else COOKIE_RETRY_INTERVAL
                         panel_clicks[key] = (attempts + 1, monotonic() + interval)
                         if attempts == 0:
-                            deadline = monotonic() + PAGE_TIMEOUT
+                            deadline = monotonic() + page_timeout
                         result_label = "已点击" if clicked else "点击未确认"
                         check = "登录面板" if asco_access else "弹窗状态"
                         print(f"{doi} {result_label} {label}（第 {attempts + 1} 次），检查{check}。", flush=True)
@@ -1032,7 +1032,7 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                     elif not control.click(timeout=2):
                         continue
                     performed.add(key)
-                    deadline = monotonic() + PAGE_TIMEOUT
+                    deadline = monotonic() + page_timeout
                     if action in {"get_access", "institution", "publisher_access", "wiley_pdf", "wiley_institution", "wiley_access", "ovid_institution",
                                   "organization", "select", "submit", "atypon_select", "nature_institution",
                                   "springer_link_institution", "oup_institution", "tandf_institution"}:
@@ -1057,7 +1057,7 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
             waiting_for = manual_tab = manual_deadline = None
             verification_clicker = None
             verification_tab_id = None
-            deadline = now + PAGE_TIMEOUT
+            deadline = now + page_timeout
         if manual_deadline is not None and now >= manual_deadline:
             raise VerificationTimeoutError(f"{doi} 等待{waiting_for}超过 {VERIFICATION_TIMEOUT} 秒。")
         if waiting_for is None and now >= deadline:
@@ -1066,20 +1066,21 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                 print(f"{doi} 复旦 WebVPN 门户未打开原文，重新加载门户后再试一次。", flush=True)
                 initial.get(f"{FUDAN_WEBVPN_ORIGIN}/", retry=1)
                 reuse_webvpn = False
-                deadline = now + PAGE_TIMEOUT
+                deadline = now + page_timeout
             elif authentication_started and article_url and not returned_to_article:
                 domain_limits.note_action("重新打开原论文，确认机构访问是否已生效", initial)
                 print(f"{doi} 重新打开原论文，确认机构访问是否已生效。", flush=True)
                 initial.get(article_url, retry=0)
                 returned_to_article = True
-                deadline = now + PAGE_TIMEOUT
+                deadline = now + page_timeout
             else:
                 context = f"（当前域名 {last_host}）" if last_host else ""
                 raise TimeoutError(f"{doi} 未获得可用的出版商 PDF 下载入口{context}。")
         sleep(0.4)
 
 
-def collect_article(browser, doi, resolver, destination, *, record_sources=None, stopped=None, webvpn_session=None, school=FUDAN):
+def collect_article(browser, doi, resolver, destination, *, record_sources=None, stopped=None, webvpn_session=None, school=FUDAN,
+                    page_timeout=PAGE_TIMEOUT):
     """Try the publisher PDF and enter institutional sign-in when necessary."""
     from DrissionPage.errors import PageDisconnectedError
 
@@ -1099,7 +1100,7 @@ def collect_article(browser, doi, resolver, destination, *, record_sources=None,
         webvpn_url = None
         try:
             return collect_pdf(resolver, destination, page_script=school.script(_DOI_ACCESS_PAGE), article_id=doi, tab=tab,
-                               record_sources=record_sources, stopped=stopped)
+                               record_sources=record_sources, stopped=stopped, page_timeout=page_timeout)
         except (VerificationTimeoutError, InstitutionalSubscriptionError):
             raise
         except (FileNotFoundError, PermissionError, PdfReturnedToArticleError, TimeoutError) as error:
@@ -1160,7 +1161,8 @@ def collect_article(browser, doi, resolver, destination, *, record_sources=None,
                                              stopped=stopped, webvpn_url=webvpn_url, webvpn_session=webvpn_session,
                                              reuse_webvpn=reuse_webvpn, atypon=atypon, oup=host == OUP_HOST,
                                              springer_nature=host in SPRINGER_NATURE_HOSTS,
-                                             elsevier_subscription_journal=elsevier_subscription_journal, school=school)
+                                             elsevier_subscription_journal=elsevier_subscription_journal, school=school,
+                                             page_timeout=page_timeout)
         script = INSTITUTION_DOI_PAGE_STATE
         if webvpn_url:
             if _https_host(webvpn_url) in JAMA_HOSTS:
@@ -1169,7 +1171,7 @@ def collect_article(browser, doi, resolver, destination, *, record_sources=None,
                 script = AACR_WEBVPN_DOI_PAGE_STATE
         try:
             return collect_pdf(resolver, destination, page_script=school.script(script), article_id=doi, tab=tab, navigate=False,
-                               record_sources=record_sources, stopped=stopped)
+                               record_sources=record_sources, stopped=stopped, page_timeout=page_timeout)
         except InstitutionalSubscriptionError as error:
             if webvpn_url and _https_host(webvpn_url) in JACC_HOSTS:
                 raise AtyponSubscriptionError(doi, school.chinese) from error

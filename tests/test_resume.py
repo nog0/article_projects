@@ -138,13 +138,14 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(runner.main(["--query", "sample", "--sources-dir", str(archive), "--collect",
                                           "--domain-limits", str(config), "--collect-workers", "1", "--collect-interval", "0"]), 130)
             run = next((workspace / "runs").iterdir())
-            resume = ["--resume", str(run)]
+            resume = ["--resume", str(run), "--page-timeout", "165"]
             self.assertEqual(len(list(archive.rglob("*.pdf"))), 2)
             self.assertEqual(runner.main(resume), 0)
             self.assertEqual(runner.main(resume), 0)
             self.assertEqual(len(list(archive.rglob("*.pdf"))), 3)
             with (run / oa_collect.REMAINING_CSV_NAME).open(encoding="utf-8-sig") as report:
                 self.assertEqual(list(csv.DictReader(report)), [])
+            self.assertEqual([call.kwargs["page_timeout"] for call in browser.call_args_list], [120, 120, 165])
             self.assertEqual([call.args[1][-1] for call in browser.call_args_list], ["2", "3", "3"])
             self.assertEqual(search.call_count, 1)
             next(archive.rglob("1-*.pdf")).unlink()

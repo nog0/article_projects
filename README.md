@@ -163,7 +163,7 @@ OpenAlex 将无 PMCID 的 DOI 和 PMC 云档案查不到 PDF 的题录一起处�
 
 ```bash
 python3 -m oa_collect --csv "runs/<任务目录>/download_report.csv"
-python3 -m oa_collect --csv "runs/<任务目录>/download_report.csv" --workers 3
+python3 -m oa_collect --csv "runs/<任务目录>/download_report.csv" --workers 3 --page-timeout 180
 python3 -m oa_collect --csv "runs/<任务目录>/download_report.csv" --test --serial 34 --serial 295
 ```
 
@@ -231,6 +231,8 @@ python3 -m runner --resume runs/任务目录
 模块 3 为每个工作线程创建独立的临时 Chrome 用户数据目录，每个浏览器复用一个工作标签页，连续文章直接在该标签页导航；只有机构门户或登录流程需要时才额外新建标签页，额外标签页在后台创建，需要人工操作或验证时再切到前台。使用 `--workers 1` 时，连续分配给同一账号的论文会串行复用同一个浏览器，等待配额时也会保留窗口。每篇访问前重新检查授权和配额，已有登录状态下直接下载的 PDF 也会计入账号配额。
 
 任务延期或失败后，工作线程会复用仍连接的浏览器。若 DOI 跳转到另一篇文章，该篇会重新排队重试一次。`open_access=yes` 的文章优先复用当前浏览器直接下载，遇到机构入口时再核对当前账号的授权和配额。需要机构访问时，切换账号或无法确定下一篇的账号会关闭原会话。机构认证后缺少账号标识、浏览器断开连接或成功入库 90 篇 ScienceDirect 论文时也会更换会话。批次退出时清理所有浏览器和临时目录。
+
+模块 3 的文章页和机构访问流程默认每步最多等待 120 秒。`oa_collect` 和 `runner` 均可用 `--page-timeout 180` 改为 180 秒，参数为正整数。执行下一步操作后重新计时，网页自动重定向不会单独重置计时。该参数与模块 2 的 `--timeout` 相互独立。
 
 Chrome 下载等待按传输进度计时，包括 DOI 重定向后直接返回 PDF 附件的情况。每次收到新数据会重新计时，连续 60 秒没有进展才判定超时。
 

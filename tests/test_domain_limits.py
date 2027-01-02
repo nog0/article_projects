@@ -763,9 +763,8 @@ print(type(result).__name__)
             for rule in [policy.default, *policy.groups.values(), *policy.sites.values()]:
                 self.assertNotIn("windows", rule)
             for site, rule in policy.sites.items():
-                if site in {"pubs.rsna.org", "article.cjcrcn.org"}:
-                    self.assertFalse(policy.roster(site))
-                    self.assertNotIn("per_account", rule)
+                if policy.account_order(site) == [] and "per_account" not in rule:
+                    self.assertEqual(policy.roster(site), [])
                     continue
                 self.assertTrue(rule["per_account"]["windows"])
 
@@ -980,10 +979,12 @@ print(type(result).__name__)
         self.assertEqual(policy.roster("aacrjournals.org"), ["fudan"])
         self.assertNotIn(access.RSNA_HOST, access.WEBVPN_DOI_PREFIXES)
         for site, rule in policy.sites.items():
-            if site in {access.RSNA_HOST, "article.cjcrcn.org"}:
-                self.assertFalse(policy.roster(site))
-                continue
-            self.assertTrue(policy.roster(site))
+            if policy.account_order(site) == []:
+                self.assertEqual(policy.roster(site), [])
+                if "per_account" not in rule:
+                    continue
+            else:
+                self.assertTrue(policy.roster(site))
             self.assertEqual(rule["per_account"]["windows"], [{"seconds": 3600, "max": 2}])
         self.assertFalse(limits.publisher(access.FUDAN_WEBVPN_HOST, policy))
         with patch.object(limits, "DEFAULT_POLICY", self.root / "missing.json"), patch.object(

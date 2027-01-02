@@ -133,6 +133,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--collect-interval", type=float,
                         help=("fixed seconds between consecutive tasks on one stage 3 Chrome browser "
                               f"(default: random {interval_min:g}–{interval_max:g} seconds)"))
+    parser.add_argument("--page-timeout", type=int, default=oa_collect.PAGE_TIMEOUT,
+                        help=f"stage 3 article and institutional access timeout in seconds (default: {oa_collect.PAGE_TIMEOUT})")
     parser.add_argument("--collect-workers", type=int, default=oa_collect.DEFAULT_WORKERS,
                         help=f"stage 3 concurrent Chrome workers (default: {oa_collect.DEFAULT_WORKERS})")
     domain_limits.options(parser)
@@ -142,6 +144,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.query is None and (args.output is not None or args.limit is not None):
         parser.error("--output 和 --limit 仅用于 --query 新检索。")
 
+    if args.page_timeout < 1:
+        parser.error("--page-timeout must be positive.")
     if min(args.timeout, args.pmc_workers, args.download_workers) < 1:
         parser.error("--timeout, --pmc-workers and --download-workers must be positive.")
     deferred = False
@@ -247,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
             _, collection_counts = oa_collect.collect_remaining(
                 missing_csv, output=run_dir / oa_collect.REMAINING_CSV_NAME, sources_dir=sources,
                 debug_port=args.collect_port, interval=args.collect_interval,
-                workers=args.collect_workers, institution=institution, policy=policy,
+                workers=args.collect_workers, institution=institution, policy=policy, page_timeout=args.page_timeout,
             )
             failed = failed or bool(collection_counts.get("failed"))
             deferred = bool(collection_counts.get("deferred"))
