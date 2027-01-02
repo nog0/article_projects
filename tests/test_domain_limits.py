@@ -329,6 +329,36 @@ class LimitsTest(unittest.TestCase):
         self.assertEqual(self.take("two", ledger, "other.org").uid,"user-a")
         self.assertEqual(ledger.claim("open", hint=SITE, authenticated=False).uid, "")
 
+    def test_only_unsupported_browser_counts_toward_three_requeues(self):
+        from limited_collection import Queue
+
+        jobs = [({"item": i, "nlm_id": "123"}, str(i), str(i), "", "yes") for i in (1, 2)]
+        queue = Queue(self.ledger, jobs, {1: {}, 2: {}}, lambda row: False)
+        for i in range(5):
+            job, task = queue.next()
+            self.assertEqual(job, jobs[0])
+            task.start(self.root / "first.pdf")
+            queue.rows[0]["attempts"] += 1
+            task.observe(SITE, confirmed=True)
+            if i == 1:
+                task.defer_verification("人工验证超时")
+            else:
+                token = limits.CURRENT.set(task)
+                try:
+                    with self.assertRaises(limits.Deferred):
+                        limits.page_event(dict(quotaHost=SITE, unsupportedBrowser=True))
+                finally:
+                    limits.CURRENT.reset(token)
+            task.finish("deferred")
+            queue.done(job, task, "deferred")
+            self.assertEqual(queue.pending, jobs if i < 4 else jobs[1:])
+            self.now += 300
+        self.assertEqual(queue.rows[0]["status"], "deferred")
+        self.assertIn("浏览器不支持", queue.rows[0]["reason"])
+        job, task = queue.next()
+        self.assertEqual(job, jobs[1])
+        task.finish("cancelled")
+
     def test_unsupported_browser_pauses_only_this_runs_site_for_five_minutes(self):
         task = self.take("unsupported")
         token = limits.CURRENT.set(task)

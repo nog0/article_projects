@@ -51,6 +51,7 @@ class Queue:
         self.hints = {}
         self.delays = {}
         self.settlements = {}
+        self.unsupported_requeues = {}
         self.access = set()
         for job in jobs:
             row, serial, doi, resolver, _ = job
@@ -168,6 +169,15 @@ class Queue:
             if task.waiting:
                 record.update(reason=task.waiting.reason, next_at=limits.utc(task.waiting.until))
             if status == "deferred" and not self.stopped.is_set():
+                if task.unsupported_browser:
+                    retries = self.unsupported_requeues.get(serial, 0)
+                    if retries >= 3:
+                        print(f"序号 {serial} {task.waiting.reason}，已重排 3 次，本轮不再重试。", flush=True)
+                        self.changed.notify_all()
+                        return
+                    self.unsupported_requeues[serial] = retries + 1
+                    print(f"序号 {serial} {task.waiting.reason}，5 分钟后可重试（重排第 {retries + 1}/3 次）。",
+                          flush=True)
                 if task.site != limits.UNKNOWN:
                     self.hints[serial] = task.site
                 if task.bound or task.paid:

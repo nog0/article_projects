@@ -629,6 +629,7 @@ class Attempt:
         self.bound = False
         self.bound_uid = ""
         self.verifying = False
+        self.unsupported_browser = False
         self.waiting = None
         self.paid = False
         self.school = ""
@@ -841,7 +842,7 @@ def page_event(page):
         reason = "浏览器不支持站点安全验证，请人工核对浏览器或 WebVPN 兼容性"
         site = publisher(host, task.policy) or task.site
         task.defer_verification(reason, site)
-        print(f"{site} {reason}，该篇保留在队列，5 分钟后可重试。", flush=True)
+        task.unsupported_browser = True
         raise Deferred
     if not host:
         return
