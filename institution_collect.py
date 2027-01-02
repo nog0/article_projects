@@ -11,7 +11,7 @@ import domain_limits
 from browser_pdf import (ONE_TRUST_COOKIE_JS, PAGE_STATE_JS, PAGE_TIMEOUT, VERIFICATION_TIMEOUT,
                          ArticleMismatchError, InstitutionalSubscriptionError, PaidAccessError,
                          PdfReturnedToArticleError, VerificationTimeoutError, collect_pdf,
-                         open_new_tab)
+                         JNCCN_PROMPT, RECAPTCHA_PROMPT, manual_verification_prompt, open_new_tab)
 from cloudflare_click import CloudflareClicker, close_tab, focus_tab
 from doi_collect import (AACR_WEBVPN_DOI_PAGE_STATE, AJR_HOSTS, ATYPON_DOI_JS, ASCO_HOSTS, ASH_ARTICLE_JS, ASH_HOSTS,
                          AUA_HOSTS, DOI_PAGE_STATE, ELSEVIER_JOURNAL_ARTICLE_JS, ELSEVIER_SUBSCRIPTION_JOURNAL_HOSTS,
@@ -73,6 +73,7 @@ ACTION_LABELS = {
     "ovid_athens": "Ovid OpenAthens",
     "ovid_search": "在 OpenAthens 搜索 {english}",
     "ovid_select": "在 OpenAthens 选择{chinese}",
+    "ovid_other": "在 OpenAthens 打开其他机构搜索",
     "cookie_settings": "Cookie settings",
     "cookie_confirm": "保存 Cookie 设置",
     "get_access": "Get Access",
@@ -344,11 +345,21 @@ if (location.hostname === 'login.wolterskluwer.com') {
 }
 if (location.hostname === 'wayfinder.openathens.net') {
     // A returning browser sees a saved institution button instead of the search field.
-    const option = [...document.querySelectorAll('button.wayfinder-item, tr.wayfinder-item[role="button"]')]
-        .find(el => enabled(el) && campusName.test(normalize(el.innerText).replace(/^access through /i, '')));
+    const options = [...document.querySelectorAll(
+        'button, a[href], [role="button"], [role="option"], .wayfinder-item, [tabindex="0"]'
+    )].filter(enabled);
+    const option = options.find(el => {
+        const label = normalize(el.innerText || el.getAttribute('aria-label')).replace(/^access through /i, '');
+        return campusName.test(label);
+    });
     if (option) return on('ovid_select', option);
     const field = document.querySelector('input#type-ahead');
     if (enabled(field) && !field.readOnly && field.value !== arguments[3]) return on('ovid_search', field);
+    if (!enabled(field)) {
+        const other = options.find(el => /^(?:查找其他机构|find (?:another|other) (?:institution|organisation|organization))(?:…|\.{3})?$/i
+            .test(normalize(el.innerText)));
+        if (other) return on('ovid_other', other);
+    }
     return page;
 }
 
@@ -803,6 +814,14 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                     if task := domain_limits.CURRENT.get():
                         task.current_domain = host
                         task.current_tab = tab
+                # School login and external redirects can bypass the publisher page scripts.
+                title = (getattr(tab, "title", "") or "").strip().casefold()
+                if title == "validate user" or (host in {"jnccn.org", "www.jnccn.org"} and
+                                                title in {"let's confirm you are human", "我们需要确认您是人类"}):
+                    domain_limits.page_event({"quotaHost": host, "challenge": True})
+                    wait_for_manually(tab, RECAPTCHA_PROMPT if title == "validate user" else JNCCN_PROMPT)
+                    manual_seen = True
+                    break
                 szu_auth = school == SZU and host and (host.endswith(".szu.edu.cn") or host in SZU_MANUAL_HOSTS)
                 if authentication_started and (host in {school.login_host, school.idp_host} or szu_auth):
                     if atypon:
@@ -866,6 +885,10 @@ def _wait_for_publisher_access(browser, resolver, doi, existing_tabs, *, initial
                     inspected = True
                     state, control = result if isinstance(result, list) else (result, None)
                     domain_limits.page_event(state)
+                    if prompt := manual_verification_prompt(state):
+                        wait_for_manually(tab, prompt)
+                        manual_seen = True
+                        break
                     if state["challenge"]:
                         if waiting_for not in {manual_login, SZU_VERIFICATION_PROMPT}:
                             # The clicker activates the window before each attempt.

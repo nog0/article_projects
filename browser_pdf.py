@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
 import domain_limits
-from cloudflare_click import CloudflareClicker, interaction_guard
+from cloudflare_click import CloudflareClicker, focus_tab, interaction_guard
 from fudan_login import SZU_MANUAL_HOSTS
 from oa_archive import is_pdf
 from runtime_platform import DEFAULT_CHROME_PROXY
@@ -35,6 +35,8 @@ DOWNLOAD_TIMEOUT = 60
 PDF_START_TIMEOUT = 12
 PDF_MENU_RETRY_DELAY = 2
 VERIFICATION_TIMEOUT = 600
+RECAPTCHA_PROMPT = "手动完成 Google reCAPTCHA 验证"
+JNCCN_PROMPT = "手动完成 JNCCN 人机验证"
 
 class PaidAccessError(PermissionError):
     """The publisher shows that the article requires purchase or subscription."""
@@ -67,16 +69,22 @@ const elsevierPdfVerification = /^security verification$/i.test(title) && (
     (/^(?:www\\.)?sciencedirect\\.com$/.test(location.hostname) && /\\/pdfft\\/?$/.test(location.pathname))
 );
 // Cloudflare also sets _cf_chl_opt during background checks on healthy article pages.
-const challenge = elsevierPdfVerification ||
+const recaptcha = /^validate user$/i.test(title);
+const jnccnVerification = ['jnccn.org', 'www.jnccn.org'].includes(location.hostname) &&
+    ["Let's confirm you are human", "我们需要确认您是人类"].includes(title);
+const challenge = recaptcha || jnccnVerification || elsevierPdfVerification ||
     /^(just a moment|checking your browser|attention required|verify (that )?you are human)/i.test(title) ||
     (responseStatus >= 400 && Boolean(window._cf_chl_opt)) || Boolean(document.querySelector(
         '#challenge-form, #cf-challenge-running, iframe[src*="challenges.cloudflare.com"]'
     ));
-const unsupportedBrowser = (challenge || location.hostname === 'webvpn.fudan.edu.cn') &&
+const unsupportedBrowser = !recaptcha && !jnccnVerification &&
+    (challenge || location.hostname === 'webvpn.fudan.edu.cn') &&
     /浏览器不支持|browser (?:is )?(?:not supported|unsupported)/i.test(document.body?.innerText || '') &&
     /Cloudflare|所需的安全验证/i.test(document.body?.innerText || '');
 const page = {
     unsupportedBrowser,
+    recaptcha,
+    jnccnVerification,
     challenge,
     quotaHost: location.hostname,
     quotaStatus: responseStatus,
@@ -230,6 +238,7 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
     deadline = monotonic() + PAGE_TIMEOUT
     verification_deadline = None
     verification_clicker = None
+    manual_prompt = None
     downloading = False
     extended_pdf_selected = False
     pdf_source_document = None
@@ -277,16 +286,21 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
         if page and page["startedAt"] != previous_document:
             domain_limits.page_event(page)
             if page["challenge"]:
-                if verification_deadline is None:
+                prompt = manual_verification_prompt(page)
+                if verification_deadline is None or manual_prompt != prompt:
                     verification_deadline = monotonic() + VERIFICATION_TIMEOUT
-                    # The clicker activates the window on each attempt.
-                    prompt = "完成 PDF 下载阶段的人机验证" if downloading else "完成人工验证"
+                    manual_prompt = prompt
+                    if manual_prompt:
+                        focus_tab(browser, tab)
+                    else:
+                        prompt = "完成 PDF 下载阶段的人机验证" if downloading else "完成人工验证"
                     domain_limits.note_action("等待" + prompt, tab)
                     print(f"请在 Chrome 中为 {article_id} {prompt}，最多等待 {VERIFICATION_TIMEOUT} 秒。",
                           file=sys.stderr, flush=True)
-                if verification_clicker is None:
-                    verification_clicker = CloudflareClicker(tab, browser, article_id)
-                verification_clicker.try_click(stopped)
+                if not manual_prompt:
+                    if verification_clicker is None:
+                        verification_clicker = CloudflareClicker(tab, browser, article_id)
+                    verification_clicker.try_click(stopped)
             elif page.get("articleMismatch"):
                 raise ArticleMismatchError(f"{article_id} 跳转到了另一篇文章（DOI {page['articleMismatch']}）。")
             elif institution := page.get("subscriptionUnavailable"):
@@ -433,6 +447,14 @@ def _collect_in_tab(browser, tab, article_url, destination, staging, page_script
             sleep(0.5)
         else:
             stopped.wait(0.5)
+
+
+def manual_verification_prompt(page):
+    if page.get("jnccnVerification"):
+        return JNCCN_PROMPT
+    if page.get("recaptcha"):
+        return RECAPTCHA_PROMPT
+    return None
 
 
 def _connect_browser(debug_port=None, *, profile_root=None):

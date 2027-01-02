@@ -13,6 +13,27 @@ from browser_pdf import PaidAccessError
 
 
 class ArticleTabTests(unittest.TestCase):
+    def test_recaptcha_waits_ten_minutes_without_using_cloudflare_clicker(self):
+        self.check_manual_wait("recaptcha")
+
+    def test_jnccn_waits_ten_minutes_without_using_cloudflare_clicker(self):
+        self.check_manual_wait("jnccnVerification")
+
+    def check_manual_wait(self, flag):
+        browser, tab = Mock(), Mock(tab_id="article")
+        browser._dl_mgr.get_tab_missions.return_value = set()
+        tab.run_js.return_value = {"challenge": True, flag: True, "startedAt": 123}
+        with TemporaryDirectory() as directory, patch.object(browser_pdf, "focus_tab") as focus, \
+                patch.object(browser_pdf, "CloudflareClicker") as clicker, \
+                patch.object(browser_pdf, "sleep") as sleep, \
+                patch.object(browser_pdf, "monotonic", side_effect=lambda: sleep.call_count * 300):
+            with self.assertRaisesRegex(browser_pdf.VerificationTimeoutError, "600"):
+                browser_pdf._collect_in_tab(browser, tab, "", self.pdf, Path(directory), "", "21",
+                                            None, navigate=False, cleanup=None)
+        self.assertEqual(sleep.call_count, 2)
+        focus.assert_called_once_with(browser, tab)
+        clicker.assert_not_called()
+
     def setUp(self):
         self.pdf = Path("paper.pdf")
 

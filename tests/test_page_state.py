@@ -39,6 +39,20 @@ option.innerText = en + ' Hospital';
 assert.equal(run().action, undefined);
 field.value = '';
 assert.equal(run()[0].action, 'ovid_search');
+// The saved-school page has no search field and can use a plain link.
+document.querySelector = () => null;
+const remove = {...field, innerText: '删除机构'};
+const search = {...field, innerText: '查找其他机构...'};
+const saved = {...field, innerText: zh + '(' + en + ')'};
+document.querySelectorAll = s => s.includes('a[href]') ? [wrong, remove, search, saved] : [];
+assert.equal(run()[0].action, 'ovid_select');
+assert.equal(run()[1], saved);
+saved.innerText = other;
+assert.equal(run()[0].action, 'ovid_other');
+assert.equal(run()[1], search);
+saved.innerText = '';
+saved.getAttribute = name => name === 'aria-label' ? en : null;
+assert.equal(run()[1], saved);
 """
         for school, other in [(FUDAN, SZU), (SZU, FUDAN)]:
             with self.subTest(school=school.key):
@@ -253,8 +267,23 @@ const challenge = inspect({
     title: 'Just a moment...', querySelector: unexpected, querySelectorAll: unexpected,
 }, location, performance, {});
 assert.equal(challenge.challenge, true);
+assert.equal(challenge.recaptcha, false);
 assert.equal(challenge.quotaStatus, 403);
 assert.equal(challenge.unsupportedBrowser, false);
+const manual = inspect({
+    title: ' Validate User ', querySelector: unexpected, querySelectorAll: unexpected,
+}, location, performance, {_cf_chl_opt: {}});
+assert.equal(manual.challenge, true);
+assert.equal(manual.recaptcha, true);
+assert.equal(manual.unsupportedBrowser, false);
+for (const host of ['jnccn.org', 'www.jnccn.org']) {
+    for (const title of ["Let's confirm you are human", '我们需要确认您是人类']) {
+        const result = inspect({title, querySelector: unexpected}, new URL('https://' + host), performance, {});
+        assert.equal(result.challenge, true);
+        assert.equal(result.jnccnVerification, true);
+        assert.equal(result.recaptcha, false);
+    }
+}
 const portal = new URL('https://webvpn.fudan.edu.cn/https/example/article');
 const blocked = inspect({
     title: 'aacrjournals.org', body: {innerText: '浏览器不支持 所需的安全验证'},
@@ -266,7 +295,13 @@ const article = {title: 'Paper', querySelector: selector => {
     assert.doesNotMatch(selector, /captcha|awswaf/i);
     return null;
 }, querySelectorAll: unexpected};
+for (const host of ['example.org', 'jnccn.org.example.org']) {
+    assert.equal(inspect({...article, title: "Let's confirm you are human"},
+                         new URL('https://' + host), performance, {}), 'continue');
+}
+assert.equal(inspect(article, new URL('https://jnccn.org'), performance, {}), 'continue');
 const captcha = new URL('https://www.google.com/recaptcha/api2/anchor');
+assert.equal(inspect({...article, title: 'Validate User Guide'}, location, performance, {}), 'continue');
 assert.equal(inspect(article, captcha, performance, {gokuProps: {}}), 'continue');
 assert.equal(inspect(article, location, performance, {}), 'continue');
 assert.equal(inspect({...article, contentType: 'application/pdf'}, location, performance, {}).inlinePdf, true);

@@ -129,6 +129,31 @@ class LoginFocusTests(unittest.TestCase):
             set=SimpleNamespace(load_mode=SimpleNamespace(none=lambda: None)),
         )
 
+    def test_validate_user_pauses_institution_login_until_title_changes(self):
+        self.check_manual_title("https://id.elsevier.com/as/authorization.oauth2", "Validate User")
+
+    def test_jnccn_title_pauses_until_redirect_to_publisher(self):
+        self.check_manual_title("https://jnccn.org/", "Let's confirm you are human")
+        self.check_manual_title("https://www.jnccn.org/", "我们需要确认您是人类")
+
+    def check_manual_title(self, url, title):
+        tab = self.tab(url)
+        tab.title = title
+        tab.run_js = Mock(return_value={"challenge": False, "action": "download"})
+        browser = SimpleNamespace(get_tabs=lambda: [tab])
+        def redirect(_):
+            tab.title = "Article"
+            tab.url = "https://id.elsevier.com/as/authorization.oauth2"
+
+        with patch.object(institution_collect, "sleep", side_effect=redirect), \
+                patch.object(institution_collect, "focus_tab") as focus, \
+                patch.object(institution_collect, "CloudflareClicker") as clicker:
+            result = institution_collect._wait_for_publisher_access(
+                browser, "https://doi.org/10.1234/test", "10.1234/test", set(), initial=tab, navigate=False)
+        self.assertIs(result, tab)
+        focus.assert_called_once_with(browser, tab)
+        clicker.assert_not_called()
+
     def test_auto_login_does_not_focus_the_browser(self):
         stopped = Event()
 

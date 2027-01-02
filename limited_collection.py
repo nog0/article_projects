@@ -50,6 +50,7 @@ class Queue:
         serials = set()
         self.hints = {}
         self.delays = {}
+        self.settlements = {}
         self.access = set()
         for job in jobs:
             row, serial, doi, resolver, _ = job
@@ -90,6 +91,7 @@ class Queue:
                     self.idle_since = time.monotonic()
                 earliest = float("inf")
                 blocked = {}
+                waiting_for_reset = False
                 # One routing snapshot per scan. Admission still runs in a fresh write transaction.
                 with self.ledger.transaction() as (db, ts):
                     routes = dict(self.policy.journals)
@@ -113,22 +115,23 @@ class Queue:
                         continue
                     # Open articles and authenticated articles can have different budgets.
                     authenticated = access != "yes" or serial in self.access
-                    key = (site, authenticated)
+                    settlement = self.settlements.get(serial, "")
+                    key = (site, authenticated, settlement, journal if settlement else "")
                     result = self.delays.get(serial) or blocked.get(key)
                     if not result or result.until <= now:
-                        result = self.ledger.claim(doi, journal, hint or "", authenticated=authenticated)
+                        result = self.ledger.claim(doi, journal, hint or "", authenticated=authenticated,
+                                                   settlement_site=settlement)
                         if isinstance(result, limits.Wait) and result.reason != "同篇正在处理" and site != limits.UNKNOWN:
                             blocked[key] = result
                     if isinstance(result, limits.Wait):
                         record.update(reason=result.reason, next_at=limits.utc(result.until))
-                        if result.skip:
-                            self.pending.remove(job)
-                            continue
+                        waiting_for_reset |= result.wait_for_reset
                         earliest = min(earliest, result.until)
                         if self.policy.order == "strict":
                             break
                         continue
                     self.pending.remove(job)
+                    self.settlements.pop(serial, None)
                     self.active += 1
                     self.idle_since = None
                     for field in ("error_message", "current_domain", "last_action"):
@@ -138,7 +141,9 @@ class Queue:
                 if not self.pending:
                     return
                 delay = max(0.05, earliest - self.ledger.clock())
-                if not self.active:
+                # Keep polling live reservations and known reset times even when all workers
+                # are idle. An explicit zero idle budget still requests an immediate report.
+                if not self.active and (not waiting_for_reset or self.policy.idle == 0):
                     if self.idle_since is None:
                         continue
                     budget = self.policy.idle - (time.monotonic()-self.idle_since)
@@ -162,19 +167,20 @@ class Queue:
                 record["institution"] = task.school
             if task.waiting:
                 record.update(reason=task.waiting.reason, next_at=limits.utc(task.waiting.until))
-            if status == "deferred" and not self.stopped.is_set() and not (task.waiting and task.waiting.skip):
+            if status == "deferred" and not self.stopped.is_set():
                 if task.site != limits.UNKNOWN:
                     self.hints[serial] = task.site
                 if task.bound or task.paid:
                     self.access.add(serial)
+                if task.waiting and task.waiting.reason == "等待在途下载结算":
+                    self.settlements[serial] = task.site
                 if task.waiting and task.waiting.until < float("inf"):
                     self.delays[serial] = task.waiting
-                if record["attempts"] < 3 and not (task.waiting and task.waiting.reason in
-                                                   {"指定账号未获该站授权", "无匹配的授权账号", "需核对跨站机构授权"}):
+                # Admission waits can recur across any number of quota windows.
+                if not task.waiting or task.waiting.reason not in {
+                        "指定账号未获该站授权", "无匹配的授权账号", "需核对跨站机构授权", "机构入口未确认"}:
                     self.pending.append(job)
                     self.pending.sort(key=lambda j: self.position[j[1]])
-                elif record["attempts"] >= 3 and not task.waiting:
-                    record.update(reason="落点反复变化，请人工核对", next_at="")
             self.changed.notify_all()
 
 
@@ -309,7 +315,7 @@ def collect(policy, jobs, citations, directory, sources, school, workers, port, 
                     except VerificationTimeoutError as error:
                         status = "deferred"
                         task.defer_verification("人工验证超时")
-                        print(f"序号 {serial} {error}，本轮跳过该篇。", flush=True)
+                        print(f"序号 {serial} {error}，该篇保留在队列，5 分钟后可重试。", flush=True)
                     except PaidAccessError as error:
                         paid_items.add(row["item"])
                         status = "paid"

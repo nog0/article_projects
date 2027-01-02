@@ -247,11 +247,11 @@ def usage(times, window, now):
 class Wait:
     until: float
     reason: str
-    skip: bool = False
+    wait_for_reset: bool = False
 
     def priority(self):
         """An exhausted window takes precedence over a temporary start delay."""
-        return self.skip, self.until
+        return self.wait_for_reset, self.until
 
 
 class Deferred(Exception):
@@ -418,7 +418,7 @@ class Ledger:
         for window in rule.get("windows", []):
             _, ready = usage(times, window, now)
             if ready > now:
-                result = Wait(max(ready, result.until), "访问窗口", skip=True)
+                result = Wait(max(ready, result.until), "访问窗口", wait_for_reset=True)
         return result
 
     def volumes(self, db, site, uid, now, token=""):
@@ -457,10 +457,10 @@ class Ledger:
             ready = max(v[3] for v in volumes)
             if ready > now:
                 if ready < earliest.until:
-                    earliest = Wait(ready, "成功下载配额已满", skip=True)
+                    earliest = Wait(ready, "成功下载配额已满", wait_for_reset=True)
                 continue
             if any(used + held >= w["max"] for w, used, held, _ in volumes):
-                return "", Wait(float("inf"), "等待在途下载结算", skip=True)
+                return "", Wait(float("inf"), "等待在途下载结算", wait_for_reset=True)
             scope = "school:" + info["institution"]
             wait = self.wait(db, scope, self.policy.schools.get(info["institution"], {}), now, token)
             return uid, wait
@@ -479,7 +479,7 @@ class Ledger:
         candidates = {self.policy.host(site) for site, in sites}
         return candidates.pop() if len(candidates) == 1 else UNKNOWN
 
-    def claim(self, doi, journal="", hint="", *, authenticated=True):
+    def claim(self, doi, journal="", hint="", *, authenticated=True, settlement_site=""):
         """Atomically claim the DOI and check the remaining download budget."""
         doi = re.sub(r"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)", "", doi.strip().casefold())
         item = hashlib.sha256(doi.encode()).hexdigest()
@@ -491,6 +491,13 @@ class Ledger:
             site = self.predict(db, journal, now, hint)
             if db.execute("SELECT 1 FROM leases WHERE item=?", (item,)).fetchone():
                 return Wait(float("inf"), "同篇正在处理")
+            # A redirected or journal-specific article can first discover a held slot at login.
+            # Recheck that destination before opening Chrome, without reserving a second slot.
+            if settlement_site:
+                order = self.policy.account_order(settlement_site, journal)
+                _, pending = self.choose(db, settlement_site, item, now, order=order)
+                if pending.until > now:
+                    return pending
             # Ovid DOI links can pass through LWW verification before the article.
             # Check the gate without reserving LWW visits or using its accounts.
             if site == self.policy.host("www.ovid.com"):
@@ -502,7 +509,7 @@ class Ledger:
                     return pause
             scopes = {"global": self.policy.global_rule, **self.policy.scopes(site)}
             wait = max((self.wait(db, key, rule, now) for key, rule in scopes.items()), key=Wait.priority)
-            if wait.skip:
+            if wait.wait_for_reset:
                 return wait
             uid = ""
             # The forecast can reserve a site default only when there are no journal exceptions.
@@ -668,7 +675,7 @@ class Attempt:
                            key=Wait.priority, default=Wait(now, ""))
                 self.ledger.reserve(db, self.token, scopes)
                 # Repeated redirects to a full window must not extend it indefinitely.
-                if not wait.skip:
+                if not wait.wait_for_reset:
                     self.ledger.record(db, self.token, scopes, now)
                 if wait.until > now:
                     self.waiting = wait
@@ -678,7 +685,7 @@ class Attempt:
                 if not self.bound:
                     self.uid = ""
                 db.execute("UPDATE leases SET site=?,account=? WHERE token=?", (site, self.uid, self.token))
-                if (self.authenticated or self.bound) and not (self.waiting and self.waiting.skip):
+                if (self.authenticated or self.bound) and not (self.waiting and self.waiting.wait_for_reset):
                     uid, wait = self.ledger.choose(db, site, self.item, now, self.token, order=self.account_order,
                                                    pinned=self.uid if self.bound else None)
                     if wait.until > now:
@@ -766,10 +773,9 @@ class Attempt:
         site = site or self.site
         with self.ledger.transaction() as (db, now):
             self.check(db, now)
+            self.waiting = Wait(now + 300, reason, wait_for_reset=True)
             if site != UNKNOWN:
-                self.ledger.local_pauses["site:" + site] = Wait(now + 300, reason)
-        # Skip this article even if the site becomes available again during this run.
-        self.waiting = Wait(float("inf"), reason, skip=True)
+                self.ledger.local_pauses["site:" + site] = self.waiting
 
     def signal(self, reason, *, school=None, seconds=None):
         with self.ledger.transaction() as (db, now):
@@ -835,7 +841,7 @@ def page_event(page):
         reason = "浏览器不支持站点安全验证，请人工核对浏览器或 WebVPN 兼容性"
         site = publisher(host, task.policy) or task.site
         task.defer_verification(reason, site)
-        print(f"{site} {reason}，本轮跳过该篇。", flush=True)
+        print(f"{site} {reason}，该篇保留在队列，5 分钟后可重试。", flush=True)
         raise Deferred
     if not host:
         return

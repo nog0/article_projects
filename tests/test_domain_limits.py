@@ -336,7 +336,8 @@ class LimitsTest(unittest.TestCase):
             with self.assertRaises(limits.Deferred):
                 limits.page_event(dict(quotaHost="webvpn.fudan.edu.cn", challenge=True,
                                        unsupportedBrowser=True))
-            self.assertTrue(task.waiting.skip)
+            self.assertTrue(task.waiting.wait_for_reset)
+            self.assertEqual(task.waiting.until, self.now + 300)
             self.assertIn("浏览器不支持", task.waiting.reason)
             self.assertFalse(task.verifying)
         finally:
@@ -344,7 +345,7 @@ class LimitsTest(unittest.TestCase):
             task.finish("deferred")
         wait = self.ledger.claim("next", hint="www.example.org")
         self.assertEqual(wait.until, self.now + 300)
-        self.assertFalse(wait.skip)
+        self.assertTrue(wait.wait_for_reset)
         self.assertIsInstance(self.make().claim("restart", hint=SITE), limits.Attempt)
         self.now += 299
         self.assertIsInstance(self.ledger.claim("next", hint=SITE), limits.Wait)
@@ -402,14 +403,17 @@ class LimitsTest(unittest.TestCase):
         second.finish("failed")
         self.assertEqual(self.ledger.claim("three", "555").site, SITE)
 
-    def test_verification_timeout_skips_article_but_continues_at_other_site(self):
+    def test_verification_timeout_requeues_article_and_continues_at_other_site(self):
         from collections import Counter
+        from threading import Condition
         from browser_pdf import VerificationTimeoutError
         from limited_collection import collect
 
         self.cfg["journals"]["456"] = "other.org"
         self.cfg["sites"]["other.org"] = {"account_order": ["a"], "per_account": self.cfg["sites"][SITE]["per_account"]}
-        policy = self.make().policy
+        self.cfg["max_idle_seconds"] = 1
+        ledger = self.make()
+        policy = ledger.policy
         jobs = [(dict(item=i, nlm_id=journal), str(i), f"10.1234/{i}", "", "no")
                 for i, journal in enumerate(["123", "123", "456"], 1)]
         calls = []
@@ -432,25 +436,30 @@ class LimitsTest(unittest.TestCase):
             calls.append(doi)
             task.observe(task.site, confirmed=True)
             task.login(FUDAN)
-            if doi.endswith("/1"):
+            if doi.endswith("/1") and calls.count(doi) <= 3:
                 task.observe(SITE, challenge=True)
                 raise VerificationTimeoutError("等待人机验证超时")
             destination.write_bytes(PDF)
             limits.completed_pdf("", "")
             return destination, False
 
-        collect(policy, jobs, {i: {} for i in range(1, 4)}, self.root, self.root / "archive",
-                FUDAN, 1, 9222, (0, 0), counts, set(), True, Browser, download, 90)
-        self.assertEqual(calls, ["10.1234/1", "10.1234/3"])
-        self.assertEqual(counts["deferred"], 2)
-        self.assertEqual(counts["downloaded"], 1)
+        def wake(_):
+            self.assertEqual(calls[1], "10.1234/3")
+            self.now += 300
+
+        changed = Condition()
+        with patch.object(limits, "Ledger", return_value=ledger), \
+                patch("limited_collection.Condition", return_value=changed), patch.object(changed, "wait", side_effect=wake):
+            collect(policy, jobs, {i: {} for i in range(1, 4)}, self.root, self.root / "archive",
+                    FUDAN, 1, 9222, (0, 0), counts, set(), True, Browser, download, 90)
+        self.assertEqual(calls, ["10.1234/1", "10.1234/3", "10.1234/1", "10.1234/1", "10.1234/1", "10.1234/2"])
+        self.assertEqual(counts["deferred"], 0)
+        self.assertEqual(counts["downloaded"], 3)
         self.assertEqual(counts["failed"], 0)
         with (self.root / "article_report.csv").open(encoding="utf-8-sig", newline="") as report:
             rows = list(csv.DictReader(report))
-        self.assertEqual(rows[0]["reason"], "人工验证超时")
-        self.assertFalse(rows[0]["next_at"])
-        self.assertTrue(rows[1]["next_at"])
-        self.assertIsInstance(limits.Ledger(policy).claim("restart", hint=SITE), limits.Attempt)
+        self.assertEqual([r["attempts"] for r in rows], ["4", "1", "1"])
+        self.assertTrue(all(not r["reason"] and not r["next_at"] for r in rows))
 
     def test_workers_take_next_article_while_first_is_busy(self):
         from collections import Counter
@@ -497,7 +506,7 @@ class LimitsTest(unittest.TestCase):
         self.assertIsNot(browsers["10.1234/0"], browsers["10.1234/1"])
         self.assertIs(browsers["10.1234/1"], browsers["10.1234/2"])
 
-    def test_last_pending_pdf_skips_without_waiting_for_settlement(self):
+    def test_pending_download_releases_predicted_and_redirected_articles(self):
         from limited_collection import Queue
 
         self.cfg["sites"][SITE]["min_gap_seconds"] = 30
@@ -514,9 +523,21 @@ class LimitsTest(unittest.TestCase):
             task.observe(SITE, confirmed=True)
         task.finish("deferred")
         queue.done(job, task, "deferred")
-        held.finish("failed")
-        self.assertFalse(queue.pending)
+        self.assertEqual(queue.pending, jobs)
         self.assertEqual(queue.rows[1]["reason"], "等待在途下载结算")
+        self.now += 30
+        # Even after the site gap expires, a redirected job must wait for the held slot.
+        self.assertIsNone(queue.next())
+        self.assertEqual(queue.pending, jobs)
+        held.finish("failed")
+        job, task = queue.next()
+        self.assertEqual(job[1], "0")
+        task.finish("failed")
+        queue.done(job, task, "failed")
+        self.now += 30
+        job, task = queue.next()
+        self.assertEqual(job[1], "1")
+        task.finish("cancelled")
 
     def test_article_page_rechecks_unlisted_destination_before_download(self):
         self.cfg["default"]["windows"] = [{"seconds": 3600, "max": 1}]
@@ -535,12 +556,12 @@ class LimitsTest(unittest.TestCase):
                 else:
                     with self.assertRaises(limits.Deferred):
                         limits.page_event(page)
-                    self.assertTrue(task.waiting.skip)
+                    self.assertTrue(task.waiting.wait_for_reset)
                     task.finish("deferred")
             finally:
                 limits.CURRENT.reset(token)
 
-    def test_full_window_skips_predicted_and_redirected_jobs(self):
+    def test_full_window_requeues_predicted_and_redirected_jobs(self):
         from limited_collection import Queue
 
         self.cfg["max_idle_seconds"] = 300
@@ -564,12 +585,41 @@ class LimitsTest(unittest.TestCase):
         queue.done(job, task, "deferred")
         self.assertEqual(queue.rows[1]["actual"], SITE)
         self.assertEqual(queue.rows[1]["reason"], "访问窗口")
-        self.assertEqual([job[1] for job in queue.pending], ["2"])
+        self.assertEqual(queue.pending, jobs)
+        other, work = queue.next()
+        self.assertEqual(other[1], "2")
+        work.finish("cancelled")
+        queue.done(other, work, "cancelled")
         with ledger.transaction() as (db, now):
             self.assertEqual(db.execute("SELECT count(*) FROM attempts WHERE scope=?",
                                         ("site:" + SITE,)).fetchone()[0], 1)
             self.assertEqual(ledger.wait(db, "site:"+SITE, ledger.policy.sites[SITE], now).until,
                              self.now + 3600)
+
+        self.now += 3600
+        resumed, task = queue.next()
+        self.assertEqual(resumed[1], "0")
+        task.finish("cancelled")
+
+    def test_success_quota_waits_past_idle_budget_and_rechecks(self):
+        from limited_collection import Queue
+
+        self.cfg["max_idle_seconds"] = 1
+        ledger = self.make(account="a")
+        self.take("used", ledger).finish("downloaded")
+        jobs = [({"item": 0, "nlm_id": "123"}, "0", "next", "", "no")]
+        queue = Queue(ledger, jobs, {0: {}}, lambda row: False)
+
+        def reset(_):
+            self.assertEqual(queue.rows[0]["reason"], "成功下载配额已满")
+            self.assertEqual(queue.rows[0]["attempts"], 0)
+            self.now += 86400
+
+        with patch.object(queue.changed, "wait", side_effect=reset) as wait:
+            job, task = queue.next()
+        wait.assert_called_once()
+        self.assertEqual(job, jobs[0])
+        task.finish("cancelled")
 
     def test_ready_first_and_strict(self):
         from limited_collection import Queue
@@ -949,7 +999,7 @@ print(type(result).__name__)
                 task = ledger.claim(host+str(i), hint=host, authenticated=i not in (2, 3))
                 if expected is None:
                     self.assertIsInstance(task, limits.Wait)
-                    self.assertTrue(task.skip)
+                    self.assertEqual(task.reason, "成功下载配额已满")
                     continue
                 self.assertIsInstance(task, limits.Attempt)
                 task.start(self.root / f"{i}.pdf")
